@@ -705,12 +705,14 @@ class PantallaPage(Page):
         g = Adw.PreferencesGroup(title="Protección para pantallas OLED",
                                  description="Evita que se queden marcadas imágenes fijas (quemado).")
         self.oled_ext = oled_extension()
-        self.shift_row = Adw.SwitchRow(title="Mover la imagen poco a poco",
-                                       subtitle="Desplaza toda la pantalla unos píxeles cada cierto tiempo")
-        self.shift_row.add_prefix(Gtk.Image.new_from_icon_name("view-fullscreen-symbolic"))
-        self.shift_row.connect("notify::active", self._toggle_shift)
-        g.add(self.shift_row)
+        self._syncing = False
         cfg = self._read_oled_cfg()
+        self.oled_cfg = cfg
+
+        self.shift_row = Adw.SwitchRow(title="Pixel Shift",
+                                       subtitle="Mueve toda la imagen unos píxeles cada cierto tiempo")
+        self.shift_row.add_prefix(Gtk.Image.new_from_icon_name("view-fullscreen-symbolic"))
+        g.add(self.shift_row)
         self.int_row = Adw.SpinRow.new_with_range(1, 30, 1)
         self.int_row.set_title("Cada cuántos minutos")
         self.int_row.set_value(cfg["interval"])
@@ -720,9 +722,33 @@ class PantallaPage(Page):
         for r in (self.int_row, self.rad_row):
             r.connect("notify::value", self._save_oled_cfg)
             g.add(r)
+
+        self.refresh_row = Adw.SwitchRow(
+            title="Pixel Refresh",
+            subtitle="Si no usas la laptop, muestra una pantalla negra especial para que los píxeles descansen. "
+                     "Se quita al mover el mouse o tocar una tecla")
+        self.refresh_row.add_prefix(Gtk.Image.new_from_icon_name("view-refresh-symbolic"))
+        g.add(self.refresh_row)
+        self.refresh_opts = [(30, "30 segundos"), (60, "1 minuto"), (120, "2 minutos"), (300, "5 minutos")]
+        self.refresh_idle_row = Adw.ComboRow(title="Activar después de",
+                                             model=Gtk.StringList.new([t for _, t in self.refresh_opts]))
+        idx = next((i for i, (v, _) in enumerate(self.refresh_opts) if v == cfg["refresh_idle"]), 1)
+        self.refresh_idle_row.set_selected(idx)
+        self.refresh_idle_row.connect("notify::selected", self._save_oled_cfg)
+        g.add(self.refresh_idle_row)
+        test = Adw.ActionRow(title="Probar Pixel Refresh",
+                             subtitle="Se muestra 1 vez ahora; muévete o toca una tecla para quitarlo")
+        self.test_btn = Gtk.Button(label="Probar", valign=Gtk.Align.CENTER)
+        self.test_btn.connect("clicked", self._test_refresh)
+        test.add_suffix(self.test_btn)
+        g.add(test)
+        self.test_row = test
+
+        for r in (self.shift_row, self.refresh_row):
+            r.connect("notify::active", self._toggle_oled)
         if not (self.oled_ext and self.shell):
             self.shift_row.set_subtitle("Necesita GNOME y la extensión incluida (ejecuta install.sh)")
-            for r in (self.shift_row, self.int_row, self.rad_row):
+            for r in (self.shift_row, self.int_row, self.rad_row, self.refresh_row, self.refresh_idle_row, test):
                 r.set_sensitive(False)
 
         if self.iface:
@@ -785,7 +811,7 @@ class PantallaPage(Page):
 
     # OLED
     def _read_oled_cfg(self):
-        cfg = {"interval": 3, "radius": 3}
+        cfg = {"shift": True, "interval": 3, "radius": 3, "refresh": False, "refresh_idle": 60}
         try:
             with open(OLED_CFG) as f:
                 cfg.update({k: v for k, v in json.load(f).items() if k in cfg})
@@ -793,32 +819,65 @@ class PantallaPage(Page):
             pass
         return cfg
 
-    def _save_oled_cfg(self, *_):
+    def _save_oled_cfg(self, *_, test=None):
+        cfg = self.oled_cfg
+        cfg.update(shift=self.shift_row.get_active() or not self._ext_enabled() and cfg["shift"],
+                   refresh=self.refresh_row.get_active() or not self._ext_enabled() and cfg["refresh"],
+                   interval=int(self.int_row.get_value()), radius=int(self.rad_row.get_value()),
+                   refresh_idle=self.refresh_opts[self.refresh_idle_row.get_selected()][0])
+        data = dict(cfg)
+        if test:
+            data["test"] = test
         os.makedirs(os.path.dirname(OLED_CFG), exist_ok=True)
         tmp = OLED_CFG + ".tmp"
         with open(tmp, "w") as f:
-            json.dump({"interval": int(self.int_row.get_value()), "radius": int(self.rad_row.get_value())}, f)
+            json.dump(data, f)
         os.replace(tmp, OLED_CFG)
+
+    def _ext_enabled(self):
+        return bool(self.oled_ext and self.shell
+                    and self.oled_ext in self.shell.get_strv("enabled-extensions")
+                    and self.oled_ext not in self.shell.get_strv("disabled-extensions")
+                    and not self.shell.get_boolean("disable-user-extensions"))
 
     def _sync_shift(self):
         if not self.oled_ext:
             return
-        on = (self.oled_ext in self.shell.get_strv("enabled-extensions")
-              and self.oled_ext not in self.shell.get_strv("disabled-extensions")
-              and not self.shell.get_boolean("disable-user-extensions"))
+        on = self._ext_enabled()
         self._syncing = True
-        self.shift_row.set_active(on)
+        self.shift_row.set_active(on and self.oled_cfg["shift"])
+        self.refresh_row.set_active(on and self.oled_cfg["refresh"])
         self._syncing = False
-        self.int_row.set_sensitive(on)
-        self.rad_row.set_sensitive(on)
+        self._sync_oled_sensitivity()
 
-    def _toggle_shift(self, row, _):
-        if getattr(self, "_syncing", False) or not self.oled_ext:
+    def _sync_oled_sensitivity(self):
+        shift, refresh = self.shift_row.get_active(), self.refresh_row.get_active()
+        self.int_row.set_sensitive(shift)
+        self.rad_row.set_sensitive(shift)
+        self.refresh_idle_row.set_sensitive(refresh)
+        self.test_row.set_sensitive(refresh)
+
+    def _toggle_oled(self, row, _):
+        if self._syncing or not self.oled_ext:
             return
-        on = row.get_active()
-        run_async(["gnome-extensions", "enable" if on else "disable", self.oled_ext],
-                  lambda ok, out: self.toast(("Protección OLED activada" if on else "Protección OLED desactivada")
-                                             if ok else f"Error: {out[:80]} (si acabas de instalar, cierra sesión)"))
+        self.oled_cfg["shift"] = self.shift_row.get_active()
+        self.oled_cfg["refresh"] = self.refresh_row.get_active()
+        self._save_oled_cfg()
+        self._sync_oled_sensitivity()
+        want = self.oled_cfg["shift"] or self.oled_cfg["refresh"]
+        name = "Pixel Shift" if row is self.shift_row else "Pixel Refresh"
+        msg = f"{name} {'activado' if row.get_active() else 'desactivado'}"
+        if want != self._ext_enabled():
+            run_async(["gnome-extensions", "enable" if want else "disable", self.oled_ext],
+                      lambda ok, out: self.toast(msg if ok else f"Error: {out[:80]} (si acabas de instalar, "
+                                                                 "cierra sesión y vuelve a entrar)"))
+        else:
+            self.toast(msg)
+
+    def _test_refresh(self, *_):
+        import time
+        self._save_oled_cfg(test=round(time.time(), 3))
+        self.toast("Mostrando Pixel Refresh…")
 
     # ── Color
     # GNOME 51 (mutter) aplica el color en dos partes:
