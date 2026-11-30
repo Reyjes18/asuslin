@@ -1,0 +1,8 @@
+{
+  "uuid": "oled-pixel-shift@asuslin",
+  "name": "OLED Pixel Shift (Asuslin)",
+  "description": "Mueve toda la imagen unos píxeles cada pocos minutos para evitar el quemado en pantallas OLED. Se configura desde Asuslin.",
+  "shell-version": ["46", "47", "48", "49", "50", "51", "52"],
+  "url": "https://github.com/Reyjes18/asuslin",
+  "version": 1
+}

@@ -1,0 +1,132 @@
+<div align="center">
+
+<img src="data/io.github.Reyjes18.Asuslin.svg" width="112" alt="Icono de Asuslin">
+
+# Asuslin
+
+**Centro de control para laptops ASUS en Linux**
+
+Batería, ventilador, pantalla OLED, perfiles de color y el estado de todos tus dispositivos en una sola app nativa de GNOME.
+
+![Licencia MIT](https://img.shields.io/badge/licencia-MIT-blue)
+![GTK 4 + libadwaita](https://img.shields.io/badge/GTK_4-libadwaita-4a86cf)
+![Python 3](https://img.shields.io/badge/Python-3-3776ab)
+![Estado: beta](https://img.shields.io/badge/estado-beta-orange)
+
+</div>
+
+---
+
+En Windows, las laptops ASUS traen una app para cuidar la batería, cambiar el modo del ventilador o revisar el equipo. En Linux esas opciones existen, pero están repartidas entre la terminal, archivos del sistema y varias herramientas. **Asuslin las junta en una interfaz sencilla y en español**, hecha con GTK 4 y libadwaita para que se vea como el resto de tu escritorio.
+
+## Capturas
+
+| Sistema | Batería |
+|---|---|
+| ![Información del sistema](docs/screenshots/sistema.png) | ![Batería: salud, ciclos y límite de carga](docs/screenshots/bateria.png) |
+| **Energía y ventilador** | **Pantalla y colores** |
+| ![Modos de energía, ventilador y temperaturas](docs/screenshots/energia.png) | ![Protección OLED y perfiles de color](docs/screenshots/pantalla.png) |
+
+## Funciones
+
+### 🖥️ Sistema
+Modelo, versión de BIOS, procesador, gráficos (integrada y dedicada), RAM en uso, almacenamiento, pantallas (resolución, Hz y escala), distribución, kernel, escritorio y tiempo encendida.
+
+### 🔋 Batería
+- Nivel, estado, tiempo estimado y consumo en watts.
+- **Salud de la batería**: capacidad actual frente a la original, con una calificación fácil de entender.
+- **Ciclos de carga** y capacidad en Wh.
+- **Límite de carga** de 60 %, 80 % o 100 % para alargar la vida de la batería.
+- **Cargar al 100 % solo una vez**, útil antes de un viaje (requiere `asusctl`).
+
+### ⚡ Energía y ventilador
+- Modos **Silencioso**, **Equilibrado** y **Rendimiento**. En las laptops ASUS el firmware ajusta el ventilador según el modo.
+- Perfil térmico que el firmware está aplicando en ese momento.
+- **RPM del ventilador** en los modelos que las reportan (ROG y TUF, por ejemplo).
+- Temperaturas en vivo del procesador, gráficos, disco, Wi-Fi y placa, con colores de alerta.
+- Uso y frecuencia del procesador.
+
+### 🎨 Pantalla y colores
+- **Protección OLED**: mueve la imagen unos píxeles cada cierto tiempo para evitar el quemado, con intervalo y distancia ajustables (incluye una extensión de GNOME).
+- Tema oscuro y tiempo para apagar la pantalla, dos ajustes clave para cuidar un OLED.
+- **Perfiles de color**: Nativo, sRGB, Adobe RGB y Rec. 709, aplicados al instante en toda la pantalla.
+- **Luz nocturna** con control de calidez.
+
+### 🔌 Dispositivos
+Revisa de un vistazo si funcionan la pantalla, el teclado (con control de su luz), el touchpad, las bocinas, el micrófono, la cámara, el Wi-Fi, el Bluetooth, el lector de huellas, la batería, el cargador y el disco. También muestra lo que tienes conectado por USB.
+
+## Instalación
+
+### 1. Dependencias
+
+| Distribución | Comando |
+|---|---|
+| Fedora | `sudo dnf install python3-gobject gtk4 libadwaita` |
+| Ubuntu 24.04+ / Debian 13+ | `sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1` |
+| Arch / Manjaro | `sudo pacman -S python-gobject gtk4 libadwaita` |
+| openSUSE Tumbleweed | `sudo zypper install python3-gobject-Gdk typelib-1_0-Adw-1` |
+
+**Recomendado:** [`asusctl`](https://asus-linux.org), para que el límite de carga se guarde al reiniciar y para usar «Cargar al 100 % solo una vez».
+
+### 2. Asuslin
+
+```bash
+git clone https://github.com/Reyjes18/asuslin.git
+cd asuslin
+./install.sh
+```
+
+Después búscalo como **Asuslin** en tus aplicaciones o ejecuta `asuslin` en la terminal. Si usas GNOME, **cierra sesión y vuelve a entrar** una vez para activar la protección OLED.
+
+No necesita `sudo`: todo se instala en tu carpeta personal (`~/.local`).
+
+### Desinstalar
+
+```bash
+./uninstall.sh
+```
+
+## Compatibilidad
+
+Asuslin detecta qué puede hacer tu laptop y desactiva o explica lo que no está disponible.
+
+| Función | Qué usa por dentro | Notas |
+|---|---|---|
+| Límite de carga | `asusctl`, o el driver `asus-wmi` del kernel | Sin `asusctl` pide tu contraseña y el límite vuelve a 100 % al reiniciar |
+| Modos de energía | `power-profiles-daemon` / `tuned-ppd`, o `asusctl` | Es lo mismo que usa el menú rápido de GNOME |
+| RPM del ventilador | sensores `hwmon` del kernel | Solo en modelos que las reportan (ROG, TUF…); los Zenbook no |
+| Temperaturas | sensores `hwmon` | AMD e Intel |
+| Perfiles de color | `colord` | Cualquier escritorio con gestión de color |
+| Protección OLED, tema, luz nocturna | GNOME Shell 46 o más nuevo | En otros escritorios estas opciones aparecen desactivadas |
+| Luz del teclado | UPower | |
+| Lector de huellas | `fprintd` | |
+| Audio, Wi-Fi, Bluetooth | PipeWire/PulseAudio (`pactl`), NetworkManager, `rfkill` | |
+
+**Probado en:** ASUS Zenbook 14 OLED (UM3402YA) · Fedora 45 · GNOME 51.
+Si lo pruebas en otro modelo (Vivobook, ROG, TUF, ProArt…), [abre un issue](https://github.com/Reyjes18/asuslin/issues) contando cómo te fue. ¡Ayuda mucho!
+
+## Cómo funciona
+
+- **Es un solo archivo de Python** (`asuslin.py`) con GTK 4 y libadwaita. No tiene servicios propios ni nada corriendo en segundo plano.
+- **No necesita root.** Se comunica por D-Bus con servicios estándar de Linux (UPower, power-profiles, colord, fprintd, asusd) y lee la información de `/sys`. Solo pide contraseña al cambiar el límite de carga si no tienes `asusctl`.
+- La protección OLED es una extensión pequeña de GNOME Shell (`extension/`). Lee su configuración de `~/.config/oled-pixel-shift.json` y aplica los cambios al instante.
+
+## Ideas para el futuro
+
+- [ ] Control de iluminación RGB (Aura) en ROG y TUF
+- [ ] Cambio de modo de GPU (integrada/híbrida/dedicada) con `supergfxctl`
+- [ ] Curvas de ventilador personalizadas en los modelos que las soportan
+- [ ] Traducción al inglés
+- [ ] Paquete Flatpak / RPM
+
+¿Quieres ayudar? Los pull requests y los issues son bienvenidos.
+
+## English
+
+**Asuslin** is a GTK 4 / libadwaita control center for ASUS laptops on Linux (UI in Spanish for now). It shows battery health and charge cycles, sets the charge limit, switches power/fan profiles, shows temperatures and fan RPM, adds OLED burn-in protection (pixel shift) for GNOME, switches color profiles (Native, sRGB, Adobe RGB, Rec. 709) and checks the status of every device. Install it with `./install.sh` (no root needed). It works best together with [asusctl](https://asus-linux.org).
+
+## Licencia
+
+[MIT](LICENSE) © 2026 Reyjes18
+
+> Asuslin es un proyecto independiente de la comunidad. **No tiene relación con ASUSTeK Computer Inc.** ni está respaldado por ella. «ASUS», «Zenbook», «Vivobook», «ROG» y «TUF» son marcas de sus respectivos dueños y aquí solo se usan para indicar compatibilidad.

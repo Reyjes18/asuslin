@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Asuslin
+Comment=Batería, ventilador, pantalla OLED, colores y estado de los dispositivos de tu laptop ASUS
+Exec=@EXEC@
+Icon=io.github.Reyjes18.Asuslin
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=asus;zenbook;vivobook;rog;tuf;bateria;battery;ventilador;fan;oled;color;energia;power;
+StartupNotify=true
+StartupWMClass=io.github.Reyjes18.Asuslin
