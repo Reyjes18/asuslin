@@ -28,6 +28,7 @@ fi
 
 echo "==> Instalando la app…"
 install -Dm755 asuslin.py "$DATA/asuslin/asuslin.py"
+install -Dm644 asuslin_color.py "$DATA/asuslin/asuslin_color.py"
 mkdir -p "$BIN"
 ln -sf "$DATA/asuslin/asuslin.py" "$BIN/asuslin"
 install -Dm644 "data/$APP_ID.svg" "$DATA/icons/hicolor/scalable/apps/$APP_ID.svg"

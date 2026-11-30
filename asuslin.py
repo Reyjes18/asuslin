@@ -18,6 +18,12 @@ gi.require_version("Adw", "1")
 gi.require_version("Gdk", "4.0")
 from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk  # noqa: E402
 
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+try:
+    import asuslin_color as AC  # noqa: E402
+except ImportError:
+    AC = None
+
 APP_ID = "io.github.Reyjes18.Asuslin"
 VERSION = "0.1.0"
 REPO_URL = "https://github.com/Reyjes18/asuslin"
@@ -651,12 +657,21 @@ class EnergiaPage(Page):
 class PantallaPage(Page):
     title, icon = "Pantalla y colores", "video-display-symbolic"
     CM = "org.freedesktop.ColorManager"
-    COLOR_PROFILES = [
-        ("native", "Nativo de la pantalla", "Los colores originales del panel (en OLED: gama amplia e intensa)", None),
-        ("sRGB.icc", "sRGB", "Colores precisos para web, fotos y redes sociales", None),
-        ("AdobeRGB1998.icc", "Adobe RGB", "Para edición de fotos profesional", None),
-        ("Rec709.icc", "Rec. 709 (video)", "Para ver o editar video y películas", None),
+    COLOR_CFG = os.path.join(GLib.get_user_config_dir(), "asuslin", "color.json")
+    DEFAULT_COLOR = {"mode": "normal", "gamut": "srgb", "eye": 3, "temp": 6500, "r": 100, "g": 100, "b": 100}
+    EYE_KELVIN = {1: 6000, 2: 5500, 3: 5000, 4: 4500, 5: 4000}
+    MODES = [
+        ("normal", "Normal", "Colores precisos, como vienen de fábrica", "video-display-symbolic"),
+        ("vivid", "Vívido", "Usa toda la gama del panel: colores más intensos y saturados", "color-select-symbolic"),
+        ("eyecare", "Cuidado de la vista", "Menos luz azul con un tono más cálido", "view-reveal-symbolic"),
+        ("manual", "Manual", "Ajusta tú la temperatura y los canales rojo, verde y azul", "preferences-color-symbolic"),
     ]
+    GAMUT_INFO = {
+        "srgb": ("sRGB", "Para web, fotos y la mayoría del contenido (recomendado)"),
+        "p3": ("DCI-P3", "Cine y video moderno: colores más vivos sin exagerar"),
+        "adobe": ("Adobe RGB", "Fotografía e impresión"),
+        "native": ("Nativa", "Toda la gama del panel, sin limitar"),
+    }
 
     def __init__(self, win):
         super().__init__(win)
@@ -721,11 +736,8 @@ class PantallaPage(Page):
             g.add(self.idle_row)
         self.add(g)
 
-        # ── Perfiles de color
-        g = Adw.PreferencesGroup(title="Perfil de color",
-                                 description="Cambia cómo se ven los colores en toda la pantalla. Se aplica al instante.")
-        self.color_checks = radio_rows(g, self.COLOR_PROFILES, self._set_color)
-        self.add(g)
+        # ── Modos y gama de color
+        self._build_color()
 
         # ── Luz nocturna
         if self.night:
@@ -750,13 +762,10 @@ class PantallaPage(Page):
             g.add(warm)
             self.add(g)
 
-        self._display = None
-        self._native_profile = None
         if self.shell:
             self._sync_shift()
             self.shell.connect("changed::enabled-extensions", lambda *_: self._sync_shift())
             self.shell.connect("changed::disabled-extensions", lambda *_: self._sync_shift())
-        self._sync_color()
 
     # OLED
     def _read_oled_cfg(self):
@@ -795,7 +804,153 @@ class PantallaPage(Page):
                   lambda ok, out: self.toast(("Protección OLED activada" if on else "Protección OLED desactivada")
                                              if ok else f"Error: {out[:80]} (si acabas de instalar, cierra sesión)"))
 
-    # Color
+    # ── Color
+    def _build_color(self):
+        self.panel = AC.internal_panel() if AC else None
+        self._display = self._find_display()
+        self._native_profile = None
+        self._apply_src = 0
+        self.ccfg = dict(self.DEFAULT_COLOR)
+        try:
+            with open(self.COLOR_CFG) as f:
+                self.ccfg.update({k: v for k, v in json.load(f).items() if k in self.DEFAULT_COLOR})
+        except (OSError, ValueError):
+            pass
+
+        # Información del panel
+        g = Adw.PreferencesGroup(title="Tu pantalla")
+        if self.panel:
+            p = self.panel
+            g.add(info_row("Panel", f"{p.vendor} {p.name} · {'OLED' if p.is_oled else 'LCD'} · {p.connector}",
+                           "video-display-symbolic"))
+            row = Adw.ActionRow(title="Gamas de color que cubre")
+            row.add_prefix(Gtk.Image.new_from_icon_name("applications-graphics-symbolic"))
+            box = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, valign=Gtk.Align.CENTER,
+                              max_children_per_line=3, min_children_per_line=1, column_spacing=6, row_spacing=4)
+            for k, (name, _) in AC.GAMUTS.items():
+                cov = p.coverage[k]
+                box.append(pill(f"{name} {cov:.0f} %", "ok" if cov >= 95 else "warn" if cov >= 80 else "off"))
+            row.add_suffix(box)
+            g.add(row)
+        else:
+            g.add(info_row("Panel", "No se pudo leer la información de la pantalla integrada", "video-display-symbolic"))
+        self.add(g)
+
+        # Modo de color
+        usable = bool(self.panel and AC and AC.LCMS and self._display)
+        g = Adw.PreferencesGroup(title="Modo de color",
+                                 description="Se aplica al instante en toda la pantalla y se mantiene al reiniciar.")
+        self.mode_checks = radio_rows(g, self.MODES, self._on_mode)
+        self.eye_row, self.eye_scale, _ = self._scale_row(g, "Intensidad", 1, 5, 1, "eye", None, marks=True)
+        self.temp_row, self.temp_scale, _ = self._scale_row(
+            g, "Temperatura", 5000, 9300, 100, "temp", lambda v: f"{v:.0f} K", mark=6500)
+        rgb = [self._scale_row(g, name, 50, 100, 1, key, lambda v: f"{v:.0f} %")
+               for name, key in (("Rojo", "r"), ("Verde", "g"), ("Azul", "b"))]
+        self.rgb_rows = [r[0] for r in rgb]
+        self.rgb_scales = [r[1] for r in rgb]
+        reset = Adw.ActionRow(title="Restablecer colores", subtitle="Modo Normal en sRGB, como de fábrica")
+        reset.add_prefix(Gtk.Image.new_from_icon_name("edit-undo-symbolic"))
+        btn = Gtk.Button(label="Restablecer", valign=Gtk.Align.CENTER)
+        btn.connect("clicked", self._reset_color)
+        reset.add_suffix(btn)
+        reset.set_activatable_widget(btn)
+        g.add(reset)
+        if not usable:
+            g.set_description("No disponible: se necesita GNOME con colord y LittleCMS, y una pantalla integrada.")
+            g.set_sensitive(False)
+        self.add(g)
+
+        # Gama de color (solo en paneles de gama amplia)
+        self.gamut_checks, self.gamut_group = {}, None
+        if self.panel and self.panel.wide_gamut:
+            keys = ["srgb"] + [k for k in self.panel.supported_gamuts() if k != "srgb"] + ["native"]
+            g = Adw.PreferencesGroup(
+                title="Gama de color",
+                description="Tu pantalla muestra más colores que una normal. Elige qué gama imitar "
+                            "(solo aparecen las que tu panel puede mostrar).")
+            self.gamut_checks = radio_rows(g, [(k, *self.GAMUT_INFO[k], None) for k in keys], self._on_gamut)
+            g.set_sensitive(usable)
+            self.gamut_group = g
+            self.add(g)
+
+        self._detect_color_state()
+        self._sync_color_ui()
+
+    def _scale_row(self, group, title, lo, hi, step, key, fmt, marks=False, mark=None):
+        row = Adw.ActionRow(title=title)
+        scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, lo, hi, step)
+        scale.set_draw_value(False)
+        scale.set_size_request(200, -1)
+        scale.set_valign(Gtk.Align.CENTER)
+        scale.set_value(self.ccfg[key])
+        if marks:
+            for v in range(lo, hi + 1, step):
+                scale.add_mark(v, Gtk.PositionType.BOTTOM, None)
+        if mark:
+            scale.add_mark(mark, Gtk.PositionType.BOTTOM, None)
+        lbl = None
+        if fmt:
+            lbl = Gtk.Label(label=fmt(self.ccfg[key]), width_chars=7, xalign=1)
+            lbl.add_css_class("dim-label")
+            lbl.add_css_class("numeric")
+            row.add_suffix(lbl)
+        row.add_suffix(scale)
+
+        def changed(s):
+            v = int(round(s.get_value()))
+            if lbl:
+                lbl.set_label(fmt(v))
+            if self.ccfg[key] != v:
+                self.ccfg[key] = v
+                self._schedule_color()
+        scale.connect("value-changed", changed)
+        group.add(row)
+        return row, scale, lbl
+
+    def _sync_color_ui(self):
+        mode = self.ccfg["mode"]
+        set_radio(self.mode_checks, mode)
+        self.eye_row.set_visible(mode == "eyecare")
+        self.temp_row.set_visible(mode == "manual")
+        for r in self.rgb_rows:
+            r.set_visible(mode == "manual")
+        if self.gamut_group:
+            vivid = mode == "vivid"
+            set_radio(self.gamut_checks, "native" if vivid else self.ccfg["gamut"])
+            for c in self.gamut_checks.values():
+                c._row.set_sensitive(not vivid)
+
+    def _on_mode(self, key):
+        self.ccfg["mode"] = key
+        self._sync_color_ui()
+        self._schedule_color(toast=f"Modo de color: {next(t for k, t, *_ in self.MODES if k == key)}")
+
+    def _on_gamut(self, key):
+        if self.ccfg["mode"] == "vivid":
+            return
+        self.ccfg["gamut"] = key
+        self._schedule_color(toast=f"Gama de color: {self.GAMUT_INFO[key][0]}")
+
+    def _reset_color(self, *_):
+        self.ccfg = dict(self.DEFAULT_COLOR)
+        for scale, key in ((self.eye_scale, "eye"), (self.temp_scale, "temp"), *zip(self.rgb_scales, "rgb")):
+            scale.set_value(self.ccfg[key])
+        self._sync_color_ui()
+        self._schedule_color(toast="Colores restablecidos")
+
+    def _schedule_color(self, toast=None):
+        if self._apply_src:
+            GLib.source_remove(self._apply_src)
+        self._pending_toast = toast or getattr(self, "_pending_toast", None)
+
+        def go():
+            self._apply_src = 0
+            msg, self._pending_toast = self._pending_toast, None
+            self._apply_color(msg)
+            return False
+        self._apply_src = GLib.timeout_add(250, go)
+
+    # colord
     def _find_display(self):
         try:
             (paths,) = dbus_call(self.CM, "/org/freedesktop/ColorManager", self.CM,
@@ -810,43 +965,101 @@ class PantallaPage(Page):
     def _profile_file(self, path):
         return dbus_get(self.CM, path, self.CM + ".Profile", "Filename") or ""
 
-    def _sync_color(self):
-        self._display = self._find_display()
+    def _device_profiles(self):
         if not self._display:
-            for c in self.color_checks.values():
-                c._row.set_sensitive(False)
-            return
-        profiles = dbus_get(self.CM, self._display, self.CM + ".Device", "Profiles") or []
+            return []
+        return dbus_get(self.CM, self._display, self.CM + ".Device", "Profiles") or []
+
+    def _detect_color_state(self):
+        profiles = self._device_profiles()
         for p in profiles:
             if "/edid-" in self._profile_file(p):
                 self._native_profile = p
         current = os.path.basename(self._profile_file(profiles[0])) if profiles else ""
-        keys = {k for k, *_ in self.COLOR_PROFILES}
-        set_radio(self.color_checks, current if current in keys else "native")
+        if not current.startswith("asuslin-"):
+            # La pantalla está con el perfil de fábrica (o uno ajeno): se muestra como Normal/sRGB
+            self.ccfg["mode"], self.ccfg["gamut"] = "normal", "srgb"
 
-    def _set_color(self, key):
-        if not self._display:
+    def _color_gains(self):
+        c = self.ccfg
+        n = self.panel.matrix()
+        if c["mode"] == "eyecare":
+            return AC.temperature_gains(n, self.EYE_KELVIN.get(c["eye"], 5000))
+        if c["mode"] == "manual":
+            t = AC.temperature_gains(n, c["temp"])
+            return [t[0] * c["r"] / 100, t[1] * c["g"] / 100, t[2] * c["b"] / 100]
+        return [1.0, 1.0, 1.0]
+
+    def _apply_color(self, toast=None):
+        if not (self.panel and self._display and AC and AC.LCMS):
+            return
+        os.makedirs(os.path.dirname(self.COLOR_CFG), exist_ok=True)
+        with open(self.COLOR_CFG, "w") as f:
+            json.dump(self.ccfg, f)
+
+        gamut = "native" if self.ccfg["mode"] == "vivid" else self.ccfg["gamut"]
+        if gamut != "native" and gamut not in self.panel.supported_gamuts() and gamut != "srgb":
+            gamut = "srgb"
+        gains = self._color_gains()
+        default = gamut == "srgb" and all(abs(g - 1) < 1e-4 for g in gains)
+        try:
+            if default and self._native_profile:
+                self._make_default(self._native_profile)
+                self._cleanup_profiles(keep=None)
+                if toast:
+                    self.toast(toast)
+                return
+            path = AC.build_profile(self.panel, gamut, gains,
+                                    title=f"Asuslin {self.ccfg['mode']} {gamut}")
+        except (GLib.Error, RuntimeError, OSError) as e:
+            self.toast(f"No se pudo cambiar el color: {str(e)[:80]}")
+            return
+        self._wait_and_apply(path, toast, 0)
+
+    def _wait_and_apply(self, path, toast, tries):
+        # colord importa solo los .icc nuevos de ~/.local/share/icc; esperamos a que aparezca
+        try:
+            (prof,) = dbus_call(self.CM, "/org/freedesktop/ColorManager", self.CM, "FindProfileByFilename",
+                                GLib.Variant("(s)", (path,)), "(o)")
+        except GLib.Error:
+            if tries < 40:
+                GLib.timeout_add(100, lambda: self._wait_and_apply(path, toast, tries + 1) and False)
+            else:
+                self.toast("colord no cargó el perfil de color")
             return
         try:
-            if key == "native":
-                target = self._native_profile
-                if not target:
-                    raise GLib.Error("no encontré el perfil original de la pantalla")
-            else:
-                (target,) = dbus_call(self.CM, "/org/freedesktop/ColorManager", self.CM,
-                                      "FindProfileByFilename",
-                                      GLib.Variant("(s)", (f"/usr/share/color/icc/colord/{key}",)), "(o)")
-                try:
-                    dbus_call(self.CM, self._display, self.CM + ".Device", "AddProfile",
-                              GLib.Variant("(so)", ("hard", target)))
-                except GLib.Error:
-                    pass  # ya estaba agregado
-            dbus_call(self.CM, self._display, self.CM + ".Device", "MakeProfileDefault",
-                      GLib.Variant("(o)", (target,)))
-            self.toast(f"Perfil de color: {next(t for k, t, *_ in self.COLOR_PROFILES if k == key)}")
+            try:
+                dbus_call(self.CM, self._display, self.CM + ".Device", "AddProfile",
+                          GLib.Variant("(so)", ("hard", prof)))
+            except GLib.Error:
+                pass  # ya estaba agregado
+            self._make_default(prof)
+            self._cleanup_profiles(keep=prof)
+            if toast:
+                self.toast(toast)
         except GLib.Error as e:
             self.toast(f"No se pudo cambiar el color: {e.message[:80]}")
-            self._sync_color()
+
+    def _make_default(self, prof):
+        dbus_call(self.CM, self._display, self.CM + ".Device", "MakeProfileDefault", GLib.Variant("(o)", (prof,)))
+
+    def _cleanup_profiles(self, keep):
+        """Quita de la pantalla y borra los perfiles viejos que generó Asuslin."""
+        keep_file = self._profile_file(keep) if keep else None
+        for p in self._device_profiles():
+            f = self._profile_file(p)
+            if os.path.basename(f).startswith("asuslin-") and p != keep:
+                try:
+                    dbus_call(self.CM, self._display, self.CM + ".Device", "RemoveProfile",
+                              GLib.Variant("(o)", (p,)))
+                except GLib.Error:
+                    pass
+        for f in glob.glob(os.path.join(GLib.get_user_data_dir(), "icc", "asuslin-*.icc")):
+            if f != keep_file:
+                try:
+                    os.remove(f)
+                except OSError:
+                    pass
 
 
 class DispositivosPage(Page):

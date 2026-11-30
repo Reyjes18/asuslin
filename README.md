@@ -25,7 +25,9 @@ En Windows, las laptops ASUS traen una app para cuidar la batería, cambiar el m
 |---|---|
 | ![Información del sistema](docs/screenshots/sistema.png) | ![Batería: salud, ciclos y límite de carga](docs/screenshots/bateria.png) |
 | **Energía y ventilador** | **Pantalla y colores** |
-| ![Modos de energía, ventilador y temperaturas](docs/screenshots/energia.png) | ![Protección OLED y perfiles de color](docs/screenshots/pantalla.png) |
+| ![Modos de energía, ventilador y temperaturas](docs/screenshots/energia.png) | ![Protección OLED y ajustes de pantalla](docs/screenshots/pantalla.png) |
+| **Modos de color** | |
+| ![Panel detectado, gamas que cubre y modo de color manual](docs/screenshots/colores.png) | |
 
 ## Funciones
 
@@ -47,9 +49,15 @@ Modelo, versión de BIOS, procesador, gráficos (integrada y dedicada), RAM en u
 - Uso y frecuencia del procesador.
 
 ### 🎨 Pantalla y colores
+- **Detecta tu pantalla**: lee el EDID del panel para saber el fabricante, el modelo, si es OLED y **qué gamas de color cubre** (sRGB, DCI-P3, Adobe RGB).
+- **Modos de color**, al estilo de las apps de los fabricantes:
+  - **Normal**: colores precisos, como vienen de fábrica.
+  - **Vívido**: usa toda la gama del panel, con colores más intensos.
+  - **Cuidado de la vista**: menos luz azul, con 5 niveles.
+  - **Manual**: temperatura de color de 5000 K a 9300 K y ganancia de **rojo, verde y azul**.
+- **Gama de color** (en paneles de gama amplia): imita sRGB, DCI-P3, Adobe RGB o usa la gama nativa. **Solo aparecen las que tu pantalla puede mostrar.**
 - **Protección OLED**: mueve la imagen unos píxeles cada cierto tiempo para evitar el quemado, con intervalo y distancia ajustables (incluye una extensión de GNOME).
 - Tema oscuro y tiempo para apagar la pantalla, dos ajustes clave para cuidar un OLED.
-- **Perfiles de color**: Nativo, sRGB, Adobe RGB y Rec. 709, aplicados al instante en toda la pantalla.
 - **Luz nocturna** con control de calidez.
 
 ### 🔌 Dispositivos
@@ -96,7 +104,7 @@ Asuslin detecta qué puede hacer tu laptop y desactiva o explica lo que no está
 | Modos de energía | `power-profiles-daemon` / `tuned-ppd`, o `asusctl` | Es lo mismo que usa el menú rápido de GNOME |
 | RPM del ventilador | sensores `hwmon` del kernel | Solo en modelos que las reportan (ROG, TUF…); los Zenbook no |
 | Temperaturas | sensores `hwmon` | AMD e Intel |
-| Perfiles de color | `colord` | Cualquier escritorio con gestión de color |
+| Modos y gamas de color | EDID del panel + LittleCMS + `colord` + mutter | GNOME con gestión de color (probado en GNOME 51) |
 | Protección OLED, tema, luz nocturna | GNOME Shell 46 o más nuevo | En otros escritorios estas opciones aparecen desactivadas |
 | Luz del teclado | UPower | |
 | Lector de huellas | `fprintd` | |
@@ -109,6 +117,7 @@ Si lo pruebas en otro modelo (Vivobook, ROG, TUF, ProArt…), [abre un issue](ht
 
 - **Es un solo archivo de Python** (`asuslin.py`) con GTK 4 y libadwaita. No tiene servicios propios ni nada corriendo en segundo plano.
 - **No necesita root.** Se comunica por D-Bus con servicios estándar de Linux (UPower, power-profiles, colord, fprintd, asusd) y lee la información de `/sys`. Solo pide contraseña al cambiar el límite de carga si no tienes `asusctl`.
+- **Modos de color** (`asuslin_color.py`): lee los colores primarios reales del panel desde su EDID y, con LittleCMS, genera un perfil ICC a la medida. GNOME convierte todo lo que se ve en pantalla con ese perfil. Si se declara que la pantalla tiene la matriz `D = S · T⁻¹ · N` (S = sRGB, T = gama que se quiere imitar, N = panel real), el panel muestra el contenido como si estuviera en la gama T. La temperatura y el R/G/B se aplican escalando cada canal en luz lineal. Al elegir *Normal* o *Restablecer*, vuelve el perfil original que GNOME creó para tu pantalla.
 - La protección OLED es una extensión pequeña de GNOME Shell (`extension/`). Lee su configuración de `~/.config/oled-pixel-shift.json` y aplica los cambios al instante.
 
 ## Ideas para el futuro
@@ -123,7 +132,7 @@ Si lo pruebas en otro modelo (Vivobook, ROG, TUF, ProArt…), [abre un issue](ht
 
 ## English
 
-**Asuslin** is a GTK 4 / libadwaita control center for ASUS laptops on Linux (UI in Spanish for now). It shows battery health and charge cycles, sets the charge limit, switches power/fan profiles, shows temperatures and fan RPM, adds OLED burn-in protection (pixel shift) for GNOME, switches color profiles (Native, sRGB, Adobe RGB, Rec. 709) and checks the status of every device. Install it with `./install.sh` (no root needed). It works best together with [asusctl](https://asus-linux.org).
+**Asuslin** is a GTK 4 / libadwaita control center for ASUS laptops on Linux (UI in Spanish for now). It shows battery health and charge cycles, sets the charge limit, switches power/fan profiles, shows temperatures and fan RPM, adds OLED burn-in protection (pixel shift) for GNOME, reads the panel's EDID to offer color modes (Normal, Vivid, Eye care, Manual temperature + RGB gains) and only the color gamuts the panel can actually show (sRGB, DCI-P3, Adobe RGB, native) via generated ICC profiles and checks the status of every device. Install it with `./install.sh` (no root needed). It works best together with [asusctl](https://asus-linux.org).
 
 ## Licencia
 
