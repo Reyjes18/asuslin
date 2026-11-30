@@ -58,11 +58,11 @@ Modelo, versión de BIOS, procesador, gráficos (integrada y dedicada), RAM en u
 ### 🎨 Pantalla y colores
 - **Detecta tu pantalla**: lee el EDID del panel para saber el fabricante, el modelo, si es OLED y **qué gamas de color cubre** (sRGB, DCI-P3, Adobe RGB).
 - **Modos de color**, al estilo de las apps de los fabricantes:
-  - **Normal**: colores precisos, como vienen de fábrica.
-  - **Vívido**: usa toda la gama del panel, con colores más intensos.
+  - **Normal**: los colores de siempre, con toda la gama de la pantalla (el predeterminado de GNOME).
+  - **Vívido**: más contraste y colores con más fuerza, con 5 niveles.
+  - **Preciso (sRGB)**: colores exactos, como en otras pantallas; ideal para fotos y diseño. Solo aparece en pantallas de gama amplia (como los OLED).
   - **Cuidado de la vista**: menos luz azul, con 5 niveles.
   - **Manual**: temperatura de color de 5000 K a 9300 K y ganancia de **rojo, verde y azul**.
-- **Gama de color** (en paneles de gama amplia): imita sRGB, DCI-P3, Adobe RGB o usa la gama nativa. **Solo aparecen las que tu pantalla puede mostrar.**
 - **Protección OLED**: mueve la imagen unos píxeles cada cierto tiempo para evitar el quemado, con intervalo y distancia ajustables (incluye una extensión de GNOME).
 - Tema oscuro y tiempo para apagar la pantalla, dos ajustes clave para cuidar un OLED.
 - **Luz nocturna** con control de calidez.
@@ -114,7 +114,7 @@ Asuslin detecta qué puede hacer tu laptop y desactiva o explica lo que no está
 | Modos de energía | `power-profiles-daemon` / `tuned-ppd`, o `asusctl` | Es lo mismo que usa el menú rápido de GNOME |
 | RPM del ventilador | sensores `hwmon` del kernel | Solo en modelos que las reportan (ROG, TUF…); los Zenbook no |
 | Temperaturas | sensores `hwmon` | AMD e Intel |
-| Modos y gamas de color | EDID del panel + LittleCMS + `colord` + mutter | GNOME con gestión de color (probado en GNOME 51) |
+| Modos de color | EDID del panel + LittleCMS + `colord` + modo de color de mutter | GNOME reciente con modos de color en mutter (probado en GNOME 51) |
 | Protección OLED, tema, luz nocturna | GNOME Shell 46 o más nuevo | En otros escritorios estas opciones aparecen desactivadas |
 | Luz del teclado | UPower | |
 | Lector de huellas | `fprintd` | |
@@ -130,7 +130,10 @@ Si lo pruebas en otro modelo (Vivobook, ROG, TUF, ProArt…), [abre un issue](ht
 
 - **Es un solo archivo de Python** (`asuslin.py`) con GTK 4 y libadwaita. No tiene servicios propios ni nada corriendo en segundo plano.
 - **No necesita root.** Se comunica por D-Bus con servicios estándar de Linux (UPower, power-profiles, colord, fprintd, asusd) y lee la información de `/sys`. Solo pide contraseña al cambiar el límite de carga si no tienes `asusctl`.
-- **Modos de color** (`asuslin_color.py`): lee los colores primarios reales del panel desde su EDID y, con LittleCMS, genera un perfil ICC a la medida. GNOME convierte todo lo que se ve en pantalla con ese perfil. Si se declara que la pantalla tiene la matriz `D = S · T⁻¹ · N` (S = sRGB, T = gama que se quiere imitar, N = panel real), el panel muestra el contenido como si estuviera en la gama T. La temperatura y el R/G/B se aplican escalando cada canal en luz lineal. Al elegir *Normal* o *Restablecer*, vuelve el perfil original que GNOME creó para tu pantalla.
+- **Modos de color** (`asuslin_color.py`): en GNOME 51 el color de la pantalla se controla en dos partes, y Asuslin usa las dos:
+  - **La gama** la decide el *modo de color* del monitor en mutter: `default` usa toda la gama del panel y `sdr-native` convierte a sRGB exacto con los primarios del EDID. Asuslin lo cambia por D-Bus (`org.gnome.Mutter.DisplayConfig`) sin tocar la resolución, la escala ni los Hz.
+  - **El tono y el contraste** salen de la curva de calibración (VCGT) del perfil ICC asignado en `colord`. Mutter la carga en la tabla `GAMMA_LUT` de la tarjeta de video. Asuslin genera ese perfil con LittleCMS: ganancias R/G/B en luz lineal para la temperatura y una curva S para el modo Vívido. Al elegir *Normal* o *Restablecer*, vuelve el perfil original que GNOME creó para tu pantalla.
+  - Mutter 51 ignora la matriz de colores del perfil ICC, así que **no se puede imitar DCI-P3 ni Adobe RGB**. Por eso Asuslin solo ofrece lo que GNOME de verdad aplica.
 - La protección OLED es una extensión pequeña de GNOME Shell (`extension/`). Lee su configuración de `~/.config/oled-pixel-shift.json` y aplica los cambios al instante.
 
 ## Ideas para el futuro
@@ -147,7 +150,7 @@ Si lo pruebas en otro modelo (Vivobook, ROG, TUF, ProArt…), [abre un issue](ht
 
 > **Beta — only tested on an ASUS Zenbook 14 OLED (UM3402YA) with Fedora 45 and GNOME 51.** Other models, distros or desktops may have bugs. Use at your own risk and please report issues.
 
-**Asuslin** is a GTK 4 / libadwaita control center for ASUS laptops on Linux (UI in Spanish for now). It shows battery health and charge cycles, sets the charge limit, switches power/fan profiles, shows temperatures and fan RPM, adds OLED burn-in protection (pixel shift) for GNOME, reads the panel's EDID to offer color modes (Normal, Vivid, Eye care, Manual temperature + RGB gains) and only the color gamuts the panel can actually show (sRGB, DCI-P3, Adobe RGB, native) via generated ICC profiles and checks the status of every device. Install it with `./install.sh` (no root needed). It works best together with [asusctl](https://asus-linux.org).
+**Asuslin** is a GTK 4 / libadwaita control center for ASUS laptops on Linux (UI in Spanish for now). It shows battery health and charge cycles, sets the charge limit, switches power/fan profiles, shows temperatures and fan RPM, adds OLED burn-in protection (pixel shift) for GNOME, reads the panel's EDID and offers color modes (Normal, Vivid, accurate sRGB on wide-gamut panels, Eye care, Manual temperature + RGB gains) using mutter's monitor color mode plus generated ICC VCGT curves and checks the status of every device. Install it with `./install.sh` (no root needed). It works best together with [asusctl](https://asus-linux.org).
 
 ## Licencia
 

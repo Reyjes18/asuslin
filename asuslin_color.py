@@ -1,23 +1,24 @@
 # SPDX-License-Identifier: MIT
 """Motor de color de Asuslin.
 
-Lee los colores primarios reales del panel desde su EDID y genera perfiles ICC
-(con LittleCMS) que GNOME/mutter usa para convertir los colores de la pantalla.
+Lee los colores primarios reales del panel desde su EDID (para saber qué gamas
+cubre) y genera perfiles ICC con una curva de calibración (VCGT) a la medida.
 
-Con eso se emulan los modos de color típicos de las laptops: Normal, Vívido,
-Cuidado de la vista y Manual (temperatura + ganancia R/G/B), y las gamas de color
-que el panel realmente puede mostrar (sRGB, DCI-P3, Adobe RGB, Nativa).
+Cómo aplica GNOME (mutter 51) el color, comprobado en su código fuente:
+  * La gama de color la decide el «modo de color» del monitor (DisplayConfig):
+      - default    → la imagen usa toda la gama del panel (colores intensos)
+      - sdr-native → mutter convierte sRGB a los primarios del panel (colores exactos)
+  * Del perfil ICC asignado en colord solo se usa la curva VCGT, que se carga en
+    la tabla GAMMA_LUT del hardware. La matriz de colores del perfil se ignora.
 
-Idea: mutter calcula  salida = D⁻¹ · XYZ(contenido sRGB).  Si declaramos que la
-pantalla tiene la matriz  D = S · T⁻¹ · N  (S = sRGB, T = gama objetivo,
-N = panel real), el panel termina mostrando el contenido como si estuviera
-codificado en la gama T. Dividir cada columna de D entre una ganancia g la
-aplica en luz lineal, lo que sirve para la temperatura de color y el R/G/B.
+Por eso la temperatura, el R/G/B y el contraste se hacen con la VCGT, y la gama
+con el modo de color del monitor.
 """
 
 import ctypes
 import glob
 import hashlib
+import math
 import os
 
 # ───────────────────────── álgebra 3×3 ─────────────────────────
@@ -215,7 +216,7 @@ class _XYZ(ctypes.Structure):
     _fields_ = [("X", ctypes.c_double), ("Y", ctypes.c_double), ("Z", ctypes.c_double)]
 
 
-SIG = {k: int.from_bytes(k.encode(), "big") for k in ("rXYZ", "gXYZ", "bXYZ", "desc", "cprt", "meta")}
+SIG = {k: int.from_bytes(k.encode(), "big") for k in ("rXYZ", "gXYZ", "bXYZ", "desc", "cprt", "meta", "vcgt")}
 
 
 def _lcms():
@@ -239,6 +240,8 @@ def _lcms():
     lib.cmsSaveProfileToFile.argtypes = [vp, ctypes.c_char_p]
     lib.cmsCloseProfile.argtypes = [vp]
     lib.cmsFreeToneCurve.argtypes = [vp]
+    lib.cmsBuildTabulatedToneCurve16.restype = vp
+    lib.cmsBuildTabulatedToneCurve16.argtypes = [vp, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint16)]
     lib.cmsMD5computeID.argtypes = [vp]
     return lib
 
@@ -256,40 +259,35 @@ def _profile(prim, white, gamma):
     return h
 
 
-def _pcs_matrix(h):
-    """Columnas rXYZ/gXYZ/bXYZ del perfil (ya adaptadas a D50 por LittleCMS)."""
-    cols = []
-    for tag in ("rXYZ", "gXYZ", "bXYZ"):
-        p = ctypes.cast(LCMS.cmsReadTag(h, SIG[tag]), ctypes.POINTER(_XYZ)).contents
-        cols.append([p.X, p.Y, p.Z])
-    return [[cols[j][i] for j in range(3)] for i in range(3)]
+def _vcgt_curve(gain, contrast, n=1024):
+    """Curva VCGT de un canal: ganancia en luz lineal y curva S de contraste."""
+    k = max(gain, 0.05) ** (1 / 2.2)  # la VCGT trabaja sobre valores ya codificados (gamma 2.2)
+    vals = (ctypes.c_uint16 * n)()
+    for i in range(n):
+        x = i / (n - 1)
+        if contrast:
+            x = x - contrast / (2 * math.pi) * math.sin(2 * math.pi * x)
+        vals[i] = int(round(min(max(x * k, 0.0), 1.0) * 65535))
+    return LCMS.cmsBuildTabulatedToneCurve16(None, n, vals)
 
 
-def build_profile(panel, gamut="srgb", gains=(1.0, 1.0, 1.0), title="Asuslin", out_dir=None):
-    """Genera un ICC para el panel y devuelve su ruta. gamut: srgb | p3 | adobe | native."""
+def needs_profile(gains=(1.0, 1.0, 1.0), contrast=0.0):
+    return contrast > 0 or any(abs(g - 1) > 1e-4 for g in gains)
+
+
+def build_profile(panel, gains=(1.0, 1.0, 1.0), contrast=0.0, title="Asuslin", out_dir=None):
+    """Genera un ICC del panel con VCGT (ganancias R,G,B lineales y contraste 0–0.5). Devuelve su ruta."""
     if LCMS is None:
         raise RuntimeError("No se encontró LittleCMS (liblcms2)")
     out_dir = out_dir or os.path.join(os.path.expanduser("~"), ".local/share/icc")
     os.makedirs(out_dir, exist_ok=True)
 
     h = _profile(panel.primaries, panel.white, panel.gamma)
-    n50 = _pcs_matrix(h)
-    if gamut == "native":
-        target50 = None
-    else:
-        ht = _profile(GAMUTS[gamut][1], D65, panel.gamma)
-        target50 = _pcs_matrix(ht)
-        LCMS.cmsCloseProfile(ht)
-    hs = _profile(GAMUTS["srgb"][1], D65, panel.gamma)
-    s50 = _pcs_matrix(hs)
-    LCMS.cmsCloseProfile(hs)
-
-    # D = S · T⁻¹ · N   (con T = N para la gama nativa → D = S)
-    d = s50 if target50 is None else mat_mul(mat_mul(s50, mat_inv(target50)), n50)
-    for j, tag in enumerate(("rXYZ", "gXYZ", "bXYZ")):
-        g = max(gains[j], 0.05)
-        xyz = _XYZ(d[0][j] / g, d[1][j] / g, d[2][j] / g)
-        LCMS.cmsWriteTag(h, SIG[tag], ctypes.byref(xyz))
+    curves = [_vcgt_curve(g, contrast) for g in gains]
+    arr = (ctypes.c_void_p * 3)(*curves)
+    LCMS.cmsWriteTag(h, SIG["vcgt"], arr)
+    for c in curves:
+        LCMS.cmsFreeToneCurve(c)
 
     mlu = LCMS.cmsMLUalloc(None, 1)
     LCMS.cmsMLUsetASCII(mlu, b"en", b"US", title.encode("ascii", "replace"))
@@ -301,7 +299,7 @@ def build_profile(panel, gamut="srgb", gains=(1.0, 1.0, 1.0), title="Asuslin", o
     LCMS.cmsMLUfree(mlu)
     LCMS.cmsMD5computeID(h)
 
-    key = f"{panel.name}|{gamut}|{gains[0]:.4f},{gains[1]:.4f},{gains[2]:.4f}"
+    key = f"{panel.name}|{gains[0]:.4f},{gains[1]:.4f},{gains[2]:.4f}|{contrast:.3f}"
     path = os.path.join(out_dir, f"asuslin-{hashlib.sha1(key.encode()).hexdigest()[:12]}.icc")
     LCMS.cmsSaveProfileToFile(h, path.encode())
     LCMS.cmsCloseProfile(h)

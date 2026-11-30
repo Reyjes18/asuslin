@@ -677,20 +677,17 @@ class PantallaPage(Page):
     title, icon = "Pantalla y colores", "video-display-symbolic"
     CM = "org.freedesktop.ColorManager"
     COLOR_CFG = os.path.join(GLib.get_user_config_dir(), "asuslin", "color.json")
-    DEFAULT_COLOR = {"mode": "normal", "gamut": "srgb", "eye": 3, "temp": 6500, "r": 100, "g": 100, "b": 100}
+    DEFAULT_COLOR = {"mode": "normal", "vivid": 3, "eye": 3, "temp": 6500, "r": 100, "g": 100, "b": 100}
     EYE_KELVIN = {1: 6000, 2: 5500, 3: 5000, 4: 4500, 5: 4000}
+    COLOR_MODE_DEFAULT, COLOR_MODE_SDR_NATIVE = 0, 2
     MODES = [
-        ("normal", "Normal", "Colores precisos, como vienen de fábrica", "video-display-symbolic"),
-        ("vivid", "Vívido", "Usa toda la gama del panel: colores más intensos y saturados", "color-select-symbolic"),
+        ("normal", "Normal", "Los colores de siempre, con toda la gama de la pantalla", "video-display-symbolic"),
+        ("vivid", "Vívido", "Más contraste y colores con más fuerza", "color-select-symbolic"),
+        ("srgb", "Preciso (sRGB)", "Colores exactos, como en otras pantallas: ideal para fotos y diseño",
+         "applications-graphics-symbolic"),
         ("eyecare", "Cuidado de la vista", "Menos luz azul con un tono más cálido", "view-reveal-symbolic"),
         ("manual", "Manual", "Ajusta tú la temperatura y los canales rojo, verde y azul", "preferences-color-symbolic"),
     ]
-    GAMUT_INFO = {
-        "srgb": ("sRGB", "Para web, fotos y la mayoría del contenido (recomendado)"),
-        "p3": ("DCI-P3", "Cine y video moderno: colores más vivos sin exagerar"),
-        "adobe": ("Adobe RGB", "Fotografía e impresión"),
-        "native": ("Nativa", "Toda la gama del panel, sin limitar"),
-    }
 
     def __init__(self, win):
         super().__init__(win)
@@ -824,19 +821,24 @@ class PantallaPage(Page):
                                              if ok else f"Error: {out[:80]} (si acabas de instalar, cierra sesión)"))
 
     # ── Color
+    # GNOME 51 (mutter) aplica el color en dos partes:
+    #   * gama: el «modo de color» del monitor (default = gama completa, sdr-native = sRGB exacto)
+    #   * tono/contraste: la curva VCGT del perfil ICC asignado en colord (va a la GAMMA_LUT)
     def _build_color(self):
         self.panel = AC.internal_panel() if AC else None
         self._display = self._find_display()
         self._native_profile = None
         self._apply_src = 0
+        self._pending_toast = None
         self.ccfg = dict(self.DEFAULT_COLOR)
         try:
             with open(self.COLOR_CFG) as f:
                 self.ccfg.update({k: v for k, v in json.load(f).items() if k in self.DEFAULT_COLOR})
         except (OSError, ValueError):
             pass
+        cm, supported = self._monitor_color_mode()
+        self.can_srgb = bool(self.panel and self.panel.wide_gamut and self.COLOR_MODE_SDR_NATIVE in supported)
 
-        # Información del panel
         g = Adw.PreferencesGroup(title="Tu pantalla")
         if self.panel:
             p = self.panel
@@ -855,11 +857,12 @@ class PantallaPage(Page):
             g.add(info_row("Panel", "No se pudo leer la información de la pantalla integrada", "video-display-symbolic"))
         self.add(g)
 
-        # Modo de color
         usable = bool(self.panel and AC and AC.LCMS and self._display)
         g = Adw.PreferencesGroup(title="Modo de color",
                                  description="Se aplica al instante en toda la pantalla y se mantiene al reiniciar.")
-        self.mode_checks = radio_rows(g, self.MODES, self._on_mode)
+        modes = [m for m in self.MODES if m[0] != "srgb" or self.can_srgb]
+        self.mode_checks = radio_rows(g, modes, self._on_mode)
+        self.vivid_row, self.vivid_scale, _ = self._scale_row(g, "Intensidad", 1, 5, 1, "vivid", None, marks=True)
         self.eye_row, self.eye_scale, _ = self._scale_row(g, "Intensidad", 1, 5, 1, "eye", None, marks=True)
         self.temp_row, self.temp_scale, _ = self._scale_row(
             g, "Temperatura", 5000, 9300, 100, "temp", lambda v: f"{v:.0f} K", mark=6500)
@@ -867,7 +870,7 @@ class PantallaPage(Page):
                for name, key in (("Rojo", "r"), ("Verde", "g"), ("Azul", "b"))]
         self.rgb_rows = [r[0] for r in rgb]
         self.rgb_scales = [r[1] for r in rgb]
-        reset = Adw.ActionRow(title="Restablecer colores", subtitle="Modo Normal en sRGB, como de fábrica")
+        reset = Adw.ActionRow(title="Restablecer colores", subtitle="Vuelve al modo Normal, como de fábrica")
         reset.add_prefix(Gtk.Image.new_from_icon_name("edit-undo-symbolic"))
         btn = Gtk.Button(label="Restablecer", valign=Gtk.Align.CENTER)
         btn.connect("clicked", self._reset_color)
@@ -879,20 +882,7 @@ class PantallaPage(Page):
             g.set_sensitive(False)
         self.add(g)
 
-        # Gama de color (solo en paneles de gama amplia)
-        self.gamut_checks, self.gamut_group = {}, None
-        if self.panel and self.panel.wide_gamut:
-            keys = ["srgb"] + [k for k in self.panel.supported_gamuts() if k != "srgb"] + ["native"]
-            g = Adw.PreferencesGroup(
-                title="Gama de color",
-                description="Tu pantalla muestra más colores que una normal. Elige qué gama imitar "
-                            "(solo aparecen las que tu panel puede mostrar).")
-            self.gamut_checks = radio_rows(g, [(k, *self.GAMUT_INFO[k], None) for k in keys], self._on_gamut)
-            g.set_sensitive(usable)
-            self.gamut_group = g
-            self.add(g)
-
-        self._detect_color_state()
+        self._detect_color_state(cm)
         self._sync_color_ui()
 
     def _scale_row(self, group, title, lo, hi, step, key, fmt, marks=False, mark=None):
@@ -929,30 +919,21 @@ class PantallaPage(Page):
     def _sync_color_ui(self):
         mode = self.ccfg["mode"]
         set_radio(self.mode_checks, mode)
+        self.vivid_row.set_visible(mode == "vivid")
         self.eye_row.set_visible(mode == "eyecare")
         self.temp_row.set_visible(mode == "manual")
         for r in self.rgb_rows:
             r.set_visible(mode == "manual")
-        if self.gamut_group:
-            vivid = mode == "vivid"
-            set_radio(self.gamut_checks, "native" if vivid else self.ccfg["gamut"])
-            for c in self.gamut_checks.values():
-                c._row.set_sensitive(not vivid)
 
     def _on_mode(self, key):
         self.ccfg["mode"] = key
         self._sync_color_ui()
         self._schedule_color(toast=f"Modo de color: {next(t for k, t, *_ in self.MODES if k == key)}")
 
-    def _on_gamut(self, key):
-        if self.ccfg["mode"] == "vivid":
-            return
-        self.ccfg["gamut"] = key
-        self._schedule_color(toast=f"Gama de color: {self.GAMUT_INFO[key][0]}")
-
     def _reset_color(self, *_):
         self.ccfg = dict(self.DEFAULT_COLOR)
-        for scale, key in ((self.eye_scale, "eye"), (self.temp_scale, "temp"), *zip(self.rgb_scales, "rgb")):
+        for scale, key in ((self.vivid_scale, "vivid"), (self.eye_scale, "eye"), (self.temp_scale, "temp"),
+                           *zip(self.rgb_scales, "rgb")):
             scale.set_value(self.ccfg[key])
         self._sync_color_ui()
         self._schedule_color(toast="Colores restablecidos")
@@ -960,7 +941,7 @@ class PantallaPage(Page):
     def _schedule_color(self, toast=None):
         if self._apply_src:
             GLib.source_remove(self._apply_src)
-        self._pending_toast = toast or getattr(self, "_pending_toast", None)
+        self._pending_toast = toast or self._pending_toast
 
         def go():
             self._apply_src = 0
@@ -968,6 +949,52 @@ class PantallaPage(Page):
             self._apply_color(msg)
             return False
         self._apply_src = GLib.timeout_add(250, go)
+
+    # modo de color del monitor (org.gnome.Mutter.DisplayConfig)
+    def _display_config(self):
+        return Gio.DBusProxy.new_for_bus_sync(
+            Gio.BusType.SESSION, Gio.DBusProxyFlags.NONE, None, "org.gnome.Mutter.DisplayConfig",
+            "/org/gnome/Mutter/DisplayConfig", "org.gnome.Mutter.DisplayConfig", None)
+
+    def _monitor_color_mode(self):
+        """(modo actual, modos soportados) de la pantalla integrada; (None, []) si no se puede."""
+        if not self.panel:
+            return None, []
+        try:
+            _, monitors, _, _ = self._display_config().call_sync(
+                "GetCurrentState", None, Gio.DBusCallFlags.NO_AUTO_START, 3000, None).unpack()
+        except GLib.Error:
+            return None, []
+        for spec, _modes, props in monitors:
+            if spec[0] == self.panel.connector:
+                return props.get("color-mode"), list(props.get("supported-color-modes", []))
+        return None, []
+
+    def _set_monitor_color_mode(self, value):
+        proxy = self._display_config()
+        serial, monitors, logical, props = proxy.call_sync(
+            "GetCurrentState", None, Gio.DBusCallFlags.NO_AUTO_START, 3000, None).unpack()
+        current = {}
+        for spec, modes, mprops in monitors:
+            if spec[0] == self.panel.connector and mprops.get("color-mode") == value:
+                return  # ya está así
+            mode_id = next((m[0] for m in modes if m[6].get("is-current")), None)
+            opts = {}
+            if "color-mode" in mprops:
+                opts["color-mode"] = GLib.Variant("u", value if spec[0] == self.panel.connector
+                                                  else mprops["color-mode"])
+            if "rgb-range" in mprops:
+                opts["rgb-range"] = GLib.Variant("u", mprops["rgb-range"])
+            current[tuple(spec)] = (spec[0], mode_id, opts)
+        # Se conserva todo lo demás tal cual (posición, escala, rotación, resolución, Hz)
+        lms = [(x, y, scale, transform, primary, [current[tuple(sp)] for sp in specs])
+               for x, y, scale, transform, primary, specs, _lp in logical]
+        out_props = {}
+        if props.get("supports-changing-layout-mode"):
+            out_props["layout-mode"] = GLib.Variant("u", props.get("layout-mode", 1))
+        proxy.call_sync("ApplyMonitorsConfig",
+                        GLib.Variant("(uua(iiduba(ssa{sv}))a{sv})", (serial, 2, lms, out_props)),
+                        Gio.DBusCallFlags.NO_AUTO_START, 5000, None)
 
     # colord
     def _find_display(self):
@@ -989,25 +1016,35 @@ class PantallaPage(Page):
             return []
         return dbus_get(self.CM, self._display, self.CM + ".Device", "Profiles") or []
 
-    def _detect_color_state(self):
+    def _detect_color_state(self, color_mode):
         profiles = self._device_profiles()
         for p in profiles:
             if "/edid-" in self._profile_file(p):
                 self._native_profile = p
         current = os.path.basename(self._profile_file(profiles[0])) if profiles else ""
-        if not current.startswith("asuslin-"):
-            # La pantalla está con el perfil de fábrica (o uno ajeno): se muestra como Normal/sRGB
-            self.ccfg["mode"], self.ccfg["gamut"] = "normal", "srgb"
+        mode = self.ccfg["mode"]
+        if mode not in {k for k, *_ in self.MODES} or (mode == "srgb" and not self.can_srgb):
+            mode = "normal"
+        uses_profile = mode in ("vivid", "eyecare", "manual")
+        if uses_profile and not current.startswith("asuslin-"):
+            mode = "normal"  # alguien quitó el perfil: lo real es el perfil de fábrica
+        if color_mode == self.COLOR_MODE_SDR_NATIVE and self.can_srgb and not uses_profile:
+            mode = "srgb"
+        elif color_mode == self.COLOR_MODE_DEFAULT and mode == "srgb":
+            mode = "normal"
+        self.ccfg["mode"] = mode
 
-    def _color_gains(self):
+    def _color_curve(self):
+        """(ganancias R,G,B lineales, contraste) del modo actual."""
         c = self.ccfg
-        n = self.panel.matrix()
+        if c["mode"] == "vivid":
+            return [1.0, 1.0, 1.0], 0.05 * c["vivid"]
         if c["mode"] == "eyecare":
-            return AC.temperature_gains(n, self.EYE_KELVIN.get(c["eye"], 5000))
+            return AC.temperature_gains(self.panel.matrix(), self.EYE_KELVIN.get(c["eye"], 5000)), 0.0
         if c["mode"] == "manual":
-            t = AC.temperature_gains(n, c["temp"])
-            return [t[0] * c["r"] / 100, t[1] * c["g"] / 100, t[2] * c["b"] / 100]
-        return [1.0, 1.0, 1.0]
+            t = AC.temperature_gains(self.panel.matrix(), c["temp"])
+            return [t[0] * c["r"] / 100, t[1] * c["g"] / 100, t[2] * c["b"] / 100], 0.0
+        return [1.0, 1.0, 1.0], 0.0
 
     def _apply_color(self, toast=None):
         if not (self.panel and self._display and AC and AC.LCMS):
@@ -1016,20 +1053,22 @@ class PantallaPage(Page):
         with open(self.COLOR_CFG, "w") as f:
             json.dump(self.ccfg, f)
 
-        gamut = "native" if self.ccfg["mode"] == "vivid" else self.ccfg["gamut"]
-        if gamut != "native" and gamut not in self.panel.supported_gamuts() and gamut != "srgb":
-            gamut = "srgb"
-        gains = self._color_gains()
-        default = gamut == "srgb" and all(abs(g - 1) < 1e-4 for g in gains)
+        if self.can_srgb:
+            try:
+                self._set_monitor_color_mode(self.COLOR_MODE_SDR_NATIVE if self.ccfg["mode"] == "srgb"
+                                             else self.COLOR_MODE_DEFAULT)
+            except GLib.Error as e:
+                self.toast(f"No se pudo cambiar la gama de color: {e.message[:80]}")
+
+        gains, contrast = self._color_curve()
         try:
-            if default and self._native_profile:
+            if not AC.needs_profile(gains, contrast) and self._native_profile:
                 self._make_default(self._native_profile)
                 self._cleanup_profiles(keep=None)
                 if toast:
                     self.toast(toast)
                 return
-            path = AC.build_profile(self.panel, gamut, gains,
-                                    title=f"Asuslin {self.ccfg['mode']} {gamut}")
+            path = AC.build_profile(self.panel, gains, contrast, title=f"Asuslin {self.ccfg['mode']}")
         except (GLib.Error, RuntimeError, OSError) as e:
             self.toast(f"No se pudo cambiar el color: {str(e)[:80]}")
             return
