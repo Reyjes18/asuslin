@@ -11,8 +11,9 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 //   punto de un recorrido pequeño alrededor del centro (máx. `radius` px).
 // * Pixel Refresh (`refresh`): si no usas la laptop durante `refresh_idle` segundos,
 //   muestra una pantalla negra con una franja tenue que la recorre despacio.
-//   En un OLED el negro apaga los píxeles, así descansan y el panel puede
-//   compensarse. Se quita al mover el mouse o tocar una tecla.
+//   En un OLED el negro apaga los píxeles y así descansan. No es el ciclo de
+//   compensación interno del panel (eso solo lo pide el firmware del
+//   fabricante). Se quita al mover el mouse o tocar una tecla.
 //
 // Todo se lee de ~/.config/oled-pixel-shift.json (lo escribe Asuslin) y se
 // aplica al instante cuando el archivo cambia. Si `test` trae una marca de

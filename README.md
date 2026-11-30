@@ -67,6 +67,15 @@ Modelo, versión de BIOS, procesador, gráficos (integrada y dedicada), RAM en u
   - **Pixel Shift**: mueve la imagen unos píxeles cada cierto tiempo para evitar el quemado, con intervalo y distancia ajustables.
   - **Pixel Refresh**: si no usas la laptop (30 s a 5 min), muestra una pantalla negra con una franja tenue para que los píxeles descansen. Se quita al mover el mouse o tocar una tecla, no interrumpe videos ni juegos en pantalla completa y tiene un botón para probarlo.
 - Tema oscuro y tiempo para apagar la pantalla, dos ajustes clave para cuidar un OLED.
+
+> [!CAUTION]
+> **Advertencias del cuidado OLED**
+> - **Reduce el riesgo de quemado, pero no lo elimina.** Nada por software puede garantizar que un OLED no se queme. Si dejas la misma imagen fija con brillo alto durante horas, el desgaste puede aparecer de todos modos.
+> - **El Pixel Refresh de Asuslin no es el del fabricante.** Las apps de los fabricantes en Windows pueden pedirle al panel un ciclo interno de compensación. En Linux no hay forma conocida de hacerlo, así que Asuslin solo apaga los píxeles con una pantalla negra para que descansen.
+> - **Pixel Shift mueve toda la imagen hasta 8 px.** En los bordes puede cortarse una franja muy delgada de la pantalla y quedar una línea negra del otro lado. Si te molesta, baja la distancia o apágalo.
+> - **Solo funciona en GNOME** (extensión de GNOME Shell) y hay que **cerrar sesión y volver a entrar** después de instalar o actualizar. En la pantalla de bloqueo y en el inicio de sesión no está activo.
+> - **El Pixel Refresh no aparece si la ventana activa está en pantalla completa**, para no cortar videos ni juegos. Mientras ves un video en pantalla completa, esa protección no actúa.
+> - **No sustituye a los ajustes del sistema**: usa tema oscuro, brillo moderado, ocultar la barra o el dock si puedes y deja que la pantalla se apague sola.
 - **Luz nocturna** con control de calidez.
 
 ### 🔌 Dispositivos
@@ -152,7 +161,7 @@ Si lo pruebas en otro modelo (Vivobook, ROG, TUF, ProArt…), [abre un issue](ht
 
 > **Beta — only tested on an ASUS Zenbook 14 OLED (UM3402YA) with Fedora 45 and GNOME 51.** Other models, distros or desktops may have bugs. Use at your own risk and please report issues.
 
-**Asuslin** is a GTK 4 / libadwaita control center for ASUS laptops on Linux (UI in Spanish for now). It shows battery health and charge cycles, sets the charge limit, switches power/fan profiles, shows temperatures and fan RPM, adds OLED care for GNOME (pixel shift and an idle pixel-refresh screen), reads the panel's EDID and offers color modes (Normal, Vivid, accurate sRGB on wide-gamut panels, Eye care, Manual temperature + RGB gains) using mutter's monitor color mode plus generated ICC VCGT curves and checks the status of every device. Install it with `./install.sh` (no root needed). It works best together with [asusctl](https://asus-linux.org).
+**Asuslin** is a GTK 4 / libadwaita control center for ASUS laptops on Linux (UI in Spanish for now). It shows battery health and charge cycles, sets the charge limit, switches power/fan profiles, shows temperatures and fan RPM, adds OLED care for GNOME (pixel shift and an idle pixel-refresh screen — it lowers the risk of burn-in but cannot prevent it, and it is not the manufacturer's hardware panel refresh), reads the panel's EDID and offers color modes (Normal, Vivid, accurate sRGB on wide-gamut panels, Eye care, Manual temperature + RGB gains) using mutter's monitor color mode plus generated ICC VCGT curves and checks the status of every device. Install it with `./install.sh` (no root needed). It works best together with [asusctl](https://asus-linux.org).
 
 ## Licencia
 
