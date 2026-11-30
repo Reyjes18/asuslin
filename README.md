@@ -12,12 +12,19 @@ Batería, ventilador, pantalla OLED, perfiles de color y el estado de todos tus 
 ![GTK 4 + libadwaita](https://img.shields.io/badge/GTK_4-libadwaita-4a86cf)
 ![Python 3](https://img.shields.io/badge/Python-3-3776ab)
 ![Estado: beta](https://img.shields.io/badge/estado-beta-orange)
+![Probado en: Fedora + GNOME](https://img.shields.io/badge/probado_en-Fedora_45_%2B_GNOME_51-yellow)
 
 </div>
 
 ---
 
 En Windows, las laptops ASUS traen una app para cuidar la batería, cambiar el modo del ventilador o revisar el equipo. En Linux esas opciones existen, pero están repartidas entre la terminal, archivos del sistema y varias herramientas. **Asuslin las junta en una interfaz sencilla y en español**, hecha con GTK 4 y libadwaita para que se vea como el resto de tu escritorio.
+
+> [!WARNING]
+> **Proyecto en fase beta, probado en un solo equipo.**
+> Asuslin solo se ha probado en una **ASUS Zenbook 14 OLED (UM3402YA)** con **Fedora 45** y **GNOME 51**.
+> En otros modelos de ASUS, otras distribuciones (Ubuntu, Arch…) u otros escritorios (KDE, XFCE…) **puede tener fallas**: opciones que no aparecen, datos incorrectos o funciones que no hacen nada.
+> Úsalo bajo tu propio riesgo y, si algo falla, [repórtalo en un issue](https://github.com/Reyjes18/asuslin/issues).
 
 ## Capturas
 
@@ -78,6 +85,9 @@ Revisa de un vistazo si funcionan la pantalla, el teclado (con control de su luz
 
 ### 2. Asuslin
 
+> [!CAUTION]
+> Asuslin cambia ajustes reales de tu equipo: el límite de carga de la batería, el modo de energía y el perfil de color de la pantalla. Si los colores se ven raros, entra a **Pantalla y colores → Restablecer** o ejecuta `./uninstall.sh`, que regresa la pantalla a su perfil de fábrica.
+
 ```bash
 git clone https://github.com/Reyjes18/asuslin.git
 cd asuslin
@@ -110,7 +120,10 @@ Asuslin detecta qué puede hacer tu laptop y desactiva o explica lo que no está
 | Lector de huellas | `fprintd` | |
 | Audio, Wi-Fi, Bluetooth | PipeWire/PulseAudio (`pactl`), NetworkManager, `rfkill` | |
 
-**Probado en:** ASUS Zenbook 14 OLED (UM3402YA) · Fedora 45 · GNOME 51.
+**Probado únicamente en:** ASUS Zenbook 14 OLED (UM3402YA) · Fedora 45 · GNOME 51.
+
+> [!IMPORTANT]
+> El resto de la tabla dice lo que *debería* funcionar según cómo está hecho el código, **no lo que se ha comprobado**. En cualquier otra combinación de laptop, distribución o escritorio pueden aparecer fallas.
 Si lo pruebas en otro modelo (Vivobook, ROG, TUF, ProArt…), [abre un issue](https://github.com/Reyjes18/asuslin/issues) contando cómo te fue. ¡Ayuda mucho!
 
 ## Cómo funciona
@@ -131,6 +144,8 @@ Si lo pruebas en otro modelo (Vivobook, ROG, TUF, ProArt…), [abre un issue](ht
 ¿Quieres ayudar? Los pull requests y los issues son bienvenidos.
 
 ## English
+
+> **Beta — only tested on an ASUS Zenbook 14 OLED (UM3402YA) with Fedora 45 and GNOME 51.** Other models, distros or desktops may have bugs. Use at your own risk and please report issues.
 
 **Asuslin** is a GTK 4 / libadwaita control center for ASUS laptops on Linux (UI in Spanish for now). It shows battery health and charge cycles, sets the charge limit, switches power/fan profiles, shows temperatures and fan RPM, adds OLED burn-in protection (pixel shift) for GNOME, reads the panel's EDID to offer color modes (Normal, Vivid, Eye care, Manual temperature + RGB gains) and only the color gamuts the panel can actually show (sRGB, DCI-P3, Adobe RGB, native) via generated ICC profiles and checks the status of every device. Install it with `./install.sh` (no root needed). It works best together with [asusctl](https://asus-linux.org).
 

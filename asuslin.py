@@ -256,6 +256,25 @@ def oled_extension():
     return None
 
 
+STATE_FILE = os.path.join(GLib.get_user_config_dir(), "asuslin", "state.json")
+
+
+def app_state():
+    try:
+        with open(STATE_FILE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_app_state(**values):
+    state = app_state()
+    state.update(values)
+    os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+    with open(STATE_FILE, "w") as f:
+        json.dump(state, f)
+
+
 # ───────────────────────── páginas ─────────────────────────
 
 class Page(Adw.PreferencesPage):
@@ -1325,9 +1344,19 @@ class Window(Adw.ApplicationWindow):
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         vendor = rd("/sys/class/dmi/id/sys_vendor", "")
         if "ASUS" not in vendor.upper():
-            banner = Adw.Banner(title="Asuslin está pensado para laptops ASUS: algunas funciones podrían no estar "
-                                      "disponibles en este equipo.", revealed=True)
-            outer.append(banner)
+            outer.append(Adw.Banner(title="Asuslin está pensado para laptops ASUS: algunas funciones podrían no "
+                                          "estar disponibles en este equipo.", revealed=True))
+        if not app_state().get("beta_warning_ok"):
+            beta = Adw.Banner(
+                title="Versión beta: solo se ha probado en una Zenbook 14 OLED (UM3402YA) con Fedora y GNOME. "
+                      "En otros equipos puede tener fallas.",
+                button_label="Entendido", revealed=True)
+
+            def dismiss(b):
+                b.set_revealed(False)
+                save_app_state(beta_warning_ok=True)
+            beta.connect("button-clicked", dismiss)
+            outer.append(beta)
         self.toasts.set_vexpand(True)
         outer.append(self.toasts)
         self.set_content(outer)
@@ -1421,7 +1450,9 @@ class App(Adw.Application):
         props = dict(
             application_name="Asuslin", application_icon=APP_ID, version=VERSION,
             developer_name="Reyjes18", license_type=Gtk.License.MIT_X11,
-            comments="Centro de control para laptops ASUS en Linux.\n"
+            comments="Centro de control para laptops ASUS en Linux.\n\n"
+                     "⚠️ Versión beta: solo probada en una Zenbook 14 OLED (UM3402YA) con Fedora 45 y "
+                     "GNOME 51. En otros modelos, distribuciones o escritorios puede tener fallas.\n\n"
                      "Proyecto independiente, sin relación con ASUSTeK Computer Inc.",
             website=REPO_URL, issue_url=f"{REPO_URL}/issues",
         )
