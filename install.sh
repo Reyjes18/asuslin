@@ -60,7 +60,3 @@ fi
 echo
 echo "✅ Asuslin instalado. Búscalo como «Asuslin» en tus aplicaciones o ejecuta: asuslin"
 [ "${EXT_NOTE:-0}" = 1 ] && echo "ℹ️  Cierra sesión y vuelve a entrar para activar la protección OLED."
-if ! command -v asusctl >/dev/null; then
-    echo "💡 Recomendado: instala asusctl (https://asus-linux.org) para que el límite de carga"
-    echo "   se guarde al reiniciar y tener la opción «Cargar al 100 % solo esta vez»."
-fi

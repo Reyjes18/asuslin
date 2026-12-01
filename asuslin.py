@@ -30,7 +30,79 @@ REPO_URL = "https://github.com/Reyjes18/asuslin"
 OLED_EXTS = ("oled-pixel-shift@asuslin", "oled-pixel-shift@local")
 OLED_CFG = os.path.join(GLib.get_user_config_dir(), "oled-pixel-shift.json")
 REFRESH_MS = 2000
-HAS_ASUSCTL = shutil.which("asusctl") is not None
+
+# ── Límite de carga sin asusctl ──
+# Asuslin escribe el límite en el driver asus-wmi del kernel y deja un servicio
+# de systemd que lo vuelve a aplicar al encender y al despertar. Todo lo que
+# necesita root se hace en un solo pkexec.
+CHARGE_HELPER = "/usr/local/libexec/asuslin-charge-limit"
+CHARGE_CONF = "/etc/asuslin/charge-limit"
+CHARGE_HELPER_SH = r"""#!/bin/sh
+# Instalado por Asuslin: aplica el límite de carga de la batería.
+CONF=/etc/asuslin/charge-limit
+apply() {
+    for f in /sys/class/power_supply/*/charge_control_end_threshold; do
+        [ -w "$f" ] && echo "$1" > "$f"
+    done
+}
+saved() { cat "$CONF" 2>/dev/null || echo 100; }
+case "$1" in
+    boot) apply "$(saved)" ;;
+    oneshot)
+        # Carga al 100 % y regresa al límite cuando se llena o se desconecta el cargador.
+        apply 100
+        i=0
+        while [ $i -lt 720 ]; do
+            sleep 60; i=$((i + 1))
+            ac=0; full=0
+            for d in /sys/class/power_supply/*; do
+                case "$(cat "$d/type" 2>/dev/null)" in
+                    Mains|USB) [ "$(cat "$d/online" 2>/dev/null)" = 1 ] && ac=1 ;;
+                    Battery)
+                        [ -e "$d/charge_control_end_threshold" ] || continue
+                        [ "$(cat "$d/status")" = Full ] && full=1
+                        [ "$(cat "$d/capacity")" -ge 100 ] && full=1 ;;
+                esac
+            done
+            [ $ac = 0 ] || [ $full = 1 ] && break
+        done
+        apply "$(saved)" ;;
+esac
+"""
+CHARGE_UNIT = f"""[Unit]
+Description=Asuslin: límite de carga de la batería
+After=multi-user.target suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh {CHARGE_HELPER} boot
+
+[Install]
+WantedBy=multi-user.target suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+"""
+# Se ejecuta como root: $1 = acción (limit|oneshot), $2 = porcentaje, $3 = helper, $4 = unidad
+CHARGE_ROOT_SH = f"""set -e
+mkdir -p /etc/asuslin /usr/local/libexec
+printf '%s' "$3" > {CHARGE_HELPER}
+chmod 755 {CHARGE_HELPER}
+printf '%s' "$4" > /etc/systemd/system/asuslin-charge-limit.service
+systemctl daemon-reload
+systemctl enable -q asuslin-charge-limit.service
+systemctl stop asuslin-oneshot.service 2>/dev/null || true
+case "$1" in
+    limit)
+        case "$2" in ''|*[!0-9]*) exit 2 ;; esac
+        [ "$2" -ge 20 ] && [ "$2" -le 100 ] || exit 2
+        echo "$2" > {CHARGE_CONF}
+        /bin/sh {CHARGE_HELPER} boot ;;
+    oneshot)
+        systemd-run -q --collect --unit=asuslin-oneshot /bin/sh {CHARGE_HELPER} oneshot ;;
+esac
+"""
+
+
+def charge_root(action, value=""):
+    return ["pkexec", "/bin/sh", "-c", CHARGE_ROOT_SH, "sh", action, str(value), CHARGE_HELPER_SH, CHARGE_UNIT]
 
 CSS = """
 .pill { border-radius: 999px; padding: 2px 10px; font-weight: bold; font-size: 0.85em; }
@@ -452,20 +524,20 @@ class BateriaPage(Page):
 
         self.limit_file = f"{b}/charge_control_end_threshold"
         if os.path.exists(self.limit_file):
-            desc = "La laptop deja de cargar al llegar al límite."
-            desc += (" Se mantiene aunque reinicies." if HAS_ASUSCTL else
-                     " Sin asusctl se pide tu contraseña y el límite vuelve a 100 % al reiniciar.")
+            desc = ("La laptop deja de cargar al llegar al límite. Se mantiene aunque reinicies; "
+                    "al cambiarlo se pide tu contraseña.")
+            if run(["systemctl", "is-active", "asusd"]) == "active":
+                desc += " Aviso: asusd (asusctl) también controla el límite y puede cambiarlo."
             g = Adw.PreferencesGroup(title="Cuidado de la batería", description=desc)
             self.limit_checks = radio_rows(g, self.LIMITS, self._set_limit)
-            if HAS_ASUSCTL:
-                once = Adw.ActionRow(title="Cargar al 100 % solo esta vez",
-                                     subtitle="Útil antes de un viaje; después vuelve a tu límite")
-                once.add_prefix(Gtk.Image.new_from_icon_name("battery-full-charging-symbolic"))
-                btn = Gtk.Button(label="Cargar", valign=Gtk.Align.CENTER)
-                btn.connect("clicked", self._oneshot)
-                once.add_suffix(btn)
-                once.set_activatable_widget(btn)
-                g.add(once)
+            once = Adw.ActionRow(title="Cargar al 100 % solo esta vez",
+                                 subtitle="Útil antes de un viaje; al llenarse o desconectar el cargador vuelve a tu límite")
+            once.add_prefix(Gtk.Image.new_from_icon_name("battery-full-charging-symbolic"))
+            btn = Gtk.Button(label="Cargar", valign=Gtk.Align.CENTER)
+            btn.connect("clicked", self._oneshot)
+            once.add_suffix(btn)
+            once.set_activatable_widget(btn)
+            g.add(once)
             self.add(g)
         else:
             self.limit_checks = {}
@@ -474,15 +546,13 @@ class BateriaPage(Page):
         def done(ok, out):
             self.toast(f"Límite de carga: {key} %" if ok else f"No se pudo cambiar: {out[:80]}")
             self.refresh()
-        if HAS_ASUSCTL:
-            run_async(["asusctl", "battery", "limit", key], done)
-        else:
-            run_async(["pkexec", "sh", "-c", f'echo {int(key)} > "$1"', "sh", self.limit_file], done)
+        run_async(charge_root("limit", int(key)), done)
 
     def _oneshot(self, _row):
-        run_async(["asusctl", "battery", "oneshot"],
-                  lambda ok, out: self.toast("Cargará al 100 % una vez y luego vuelve a tu límite"
-                                             if ok else f"No se pudo: {out[:80]}"))
+        def done(ok, out):
+            self.toast("Cargará al 100 % una vez y luego vuelve a tu límite" if ok else f"No se pudo: {out[:80]}")
+            GLib.timeout_add(1000, lambda: self.refresh() and False)
+        run_async(charge_root("oneshot"), done)
 
     def refresh(self):
         if not self.bat:
@@ -558,7 +628,8 @@ class EnergiaPage(Page):
 
     def __init__(self, win):
         super().__init__(win)
-        self.backend = "ppd" if dbus_has(self.PP[0]) else ("asusctl" if HAS_ASUSCTL else None)
+        self.backend = ("ppd" if dbus_has(self.PP[0]) else
+                        "sysfs" if os.path.exists("/sys/firmware/acpi/platform_profile") else None)
         g = Adw.PreferencesGroup(
             title="Modo de energía y ventilador",
             description="En las laptops ASUS el ventilador lo controla el firmware según el modo que elijas.")
@@ -569,7 +640,7 @@ class EnergiaPage(Page):
             modes = [m for m in self.MODES if m[0] in names] or self.MODES
         self.checks = radio_rows(g, [m[:4] for m in modes], self._set_mode)
         if not self.backend:
-            g.set_description("Instala power-profiles-daemon, tuned-ppd o asusctl para cambiar el modo.")
+            g.set_description("Instala power-profiles-daemon o tuned-ppd para cambiar el modo.")
             for c in self.checks.values():
                 c._row.set_sensitive(False)
         self.add(g)
@@ -633,9 +704,15 @@ class EnergiaPage(Page):
                 self.toast(f"Modo: {title}")
             except GLib.Error as e:
                 self.toast(f"No se pudo cambiar el modo: {e.message[:80]}")
-        elif self.backend == "asusctl":
-            asus = next(m[4] for m in self.MODES if m[0] == key)
-            run_async(["asusctl", "profile", "set", asus],
+        elif self.backend == "sysfs":
+            choices = (rd("/sys/firmware/acpi/platform_profile_choices", "") or "").split()
+            wanted = {"power-saver": ("quiet", "low-power"), "balanced": ("balanced",),
+                      "performance": ("performance",)}[key]
+            fw = next((c for c in wanted if c in choices), None)
+            if not fw:
+                self.toast("Tu laptop no tiene ese modo")
+                return
+            run_async(["pkexec", "/bin/sh", "-c", 'echo "$1" > /sys/firmware/acpi/platform_profile', "sh", fw],
                       lambda ok, out: self.toast(f"Modo: {title}" if ok else f"No se pudo: {out[:80]}"))
         GLib.timeout_add(500, lambda: self.refresh() and False)
 

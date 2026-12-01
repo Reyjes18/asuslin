@@ -46,7 +46,7 @@ Modelo, versión de BIOS, procesador, gráficos (integrada y dedicada), RAM en u
 - **Salud de la batería**: capacidad actual frente a la original, con una calificación fácil de entender.
 - **Ciclos de carga** y capacidad en Wh.
 - **Límite de carga** de 60 %, 80 % o 100 % para alargar la vida de la batería.
-- **Cargar al 100 % solo una vez**, útil antes de un viaje (requiere `asusctl`).
+- **Cargar al 100 % solo una vez**, útil antes de un viaje.
 
 ### ⚡ Energía y ventilador
 - Modos **Silencioso**, **Equilibrado** y **Rendimiento**. En las laptops ASUS el firmware ajusta el ventilador según el modo.
@@ -92,8 +92,6 @@ Revisa de un vistazo si funcionan la pantalla, el teclado (con control de su luz
 | Arch / Manjaro | `sudo pacman -S python-gobject gtk4 libadwaita` |
 | openSUSE Tumbleweed | `sudo zypper install python3-gobject-Gdk typelib-1_0-Adw-1` |
 
-**Recomendado:** [`asusctl`](https://asus-linux.org), para que el límite de carga se guarde al reiniciar y para usar «Cargar al 100 % solo una vez».
-
 ### 2. Asuslin
 
 > [!CAUTION]
@@ -121,8 +119,8 @@ Asuslin detecta qué puede hacer tu laptop y desactiva o explica lo que no está
 
 | Función | Qué usa por dentro | Notas |
 |---|---|---|
-| Límite de carga | `asusctl`, o el driver `asus-wmi` del kernel | Sin `asusctl` pide tu contraseña y el límite vuelve a 100 % al reiniciar |
-| Modos de energía | `power-profiles-daemon` / `tuned-ppd`, o `asusctl` | Es lo mismo que usa el menú rápido de GNOME |
+| Límite de carga | driver `asus-wmi` del kernel + un servicio pequeño de systemd | Pide tu contraseña al cambiarlo; se mantiene al reiniciar y al despertar. No necesita `asusctl` |
+| Modos de energía | `power-profiles-daemon` / `tuned-ppd`, o `platform_profile` del kernel | Es lo mismo que usa el menú rápido de GNOME |
 | RPM del ventilador | sensores `hwmon` del kernel | Solo en modelos que las reportan (ROG, TUF…); los Zenbook no |
 | Temperaturas | sensores `hwmon` | AMD e Intel |
 | Modos de color | EDID del panel + LittleCMS + `colord` + modo de color de mutter | GNOME reciente con modos de color en mutter (probado en GNOME 51) |
@@ -139,8 +137,8 @@ Si lo pruebas en otro modelo (Vivobook, ROG, TUF, ProArt…), [abre un issue](ht
 
 ## Cómo funciona
 
-- **Es un solo archivo de Python** (`asuslin.py`) con GTK 4 y libadwaita. No tiene servicios propios ni nada corriendo en segundo plano.
-- **No necesita root.** Se comunica por D-Bus con servicios estándar de Linux (UPower, power-profiles, colord, fprintd, asusd) y lee la información de `/sys`. Solo pide contraseña al cambiar el límite de carga si no tienes `asusctl`.
+- **Es un solo archivo de Python** (`asuslin.py`) con GTK 4 y libadwaita. No corre nada en segundo plano; lo único que instala en el sistema es el servicio `asuslin-charge-limit`, que aplica tu límite de carga al encender y al despertar, la primera vez que lo cambias.
+- **No necesita root.** Se comunica por D-Bus con servicios estándar de Linux (UPower, power-profiles, colord, fprintd) y lee la información de `/sys`. Solo pide contraseña al cambiar el límite de carga. **No necesita `asusctl`**; si lo tienes instalado, su servicio `asusd` también controla el límite y puede cambiarlo.
 - **Modos de color** (`asuslin_color.py`): en GNOME 51 el color de la pantalla se controla en dos partes, y Asuslin usa las dos:
   - **La gama** la decide el *modo de color* del monitor en mutter: `default` usa toda la gama del panel y `sdr-native` convierte a sRGB exacto con los primarios del EDID. Asuslin lo cambia por D-Bus (`org.gnome.Mutter.DisplayConfig`) sin tocar la resolución, la escala ni los Hz.
   - **El tono y el contraste** salen de la curva de calibración (VCGT) del perfil ICC asignado en `colord`. Mutter la carga en la tabla `GAMMA_LUT` de la tarjeta de video. Asuslin genera ese perfil con LittleCMS: ganancias R/G/B en luz lineal para la temperatura y una curva S para el modo Vívido. Al elegir *Normal* o *Restablecer*, vuelve el perfil original que GNOME creó para tu pantalla.
@@ -161,7 +159,7 @@ Si lo pruebas en otro modelo (Vivobook, ROG, TUF, ProArt…), [abre un issue](ht
 
 > **Beta — only tested on an ASUS Zenbook 14 OLED (UM3402YA) with Fedora 45 and GNOME 51.** Other models, distros or desktops may have bugs. Use at your own risk and please report issues.
 
-**Asuslin** is a GTK 4 / libadwaita control center for ASUS laptops on Linux (UI in Spanish for now). It shows battery health and charge cycles, sets the charge limit, switches power/fan profiles, shows temperatures and fan RPM, adds OLED care for GNOME (pixel shift and an idle pixel-refresh screen — it lowers the risk of burn-in but cannot prevent it, and it is not the manufacturer's hardware panel refresh), reads the panel's EDID and offers color modes (Normal, Vivid, accurate sRGB on wide-gamut panels, Eye care, Manual temperature + RGB gains) using mutter's monitor color mode plus generated ICC VCGT curves and checks the status of every device. Install it with `./install.sh` (no root needed). It works best together with [asusctl](https://asus-linux.org).
+**Asuslin** is a GTK 4 / libadwaita control center for ASUS laptops on Linux (UI in Spanish for now). It shows battery health and charge cycles, sets the charge limit, switches power/fan profiles, shows temperatures and fan RPM, adds OLED care for GNOME (pixel shift and an idle pixel-refresh screen — it lowers the risk of burn-in but cannot prevent it, and it is not the manufacturer's hardware panel refresh), reads the panel's EDID and offers color modes (Normal, Vivid, accurate sRGB on wide-gamut panels, Eye care, Manual temperature + RGB gains) using mutter's monitor color mode plus generated ICC VCGT curves and checks the status of every device. Install it with `./install.sh` (no root needed). It does not need asusctl: the charge limit is written to the kernel's asus-wmi driver and re-applied at boot and resume by a tiny systemd service.
 
 ## Licencia
 

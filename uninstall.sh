@@ -14,4 +14,12 @@ rm -rf "$DATA/asuslin" "$DATA/gnome-shell/extensions/$EXT_UUID"
 rm -f "$HOME/.local/bin/asuslin" "$DATA/applications/$APP_ID.desktop" \
       "$DATA/icons/hicolor/scalable/apps/$APP_ID.svg" "${XDG_CONFIG_HOME:-$HOME/.config}/oled-pixel-shift.json"
 command -v update-desktop-database >/dev/null && update-desktop-database "$DATA/applications" || true
+if [ -e /etc/systemd/system/asuslin-charge-limit.service ]; then
+    echo "==> Quitando el servicio del límite de carga (pide tu contraseña)…"
+    sudo sh -c 'systemctl disable --now asuslin-charge-limit.service asuslin-oneshot.service 2>/dev/null
+        rm -f /etc/systemd/system/asuslin-charge-limit.service /usr/local/libexec/asuslin-charge-limit
+        rm -rf /etc/asuslin
+        systemctl daemon-reload
+        for f in /sys/class/power_supply/*/charge_control_end_threshold; do echo 100 > "$f"; done' || true
+fi
 echo "Asuslin se desinstaló."
