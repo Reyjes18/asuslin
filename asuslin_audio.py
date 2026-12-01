@@ -34,6 +34,8 @@ PW_CONF = os.path.join(CONFIG_DIR, "sound-pipewire.conf")
 UNIT_NAME = "asuslin-sound.service"
 UNIT_FILE = os.path.join(os.path.dirname(CONFIG_DIR), "systemd", "user", UNIT_NAME)
 NODE_NAME = "asuslin_sound"
+HP_NODE_NAME = "asuslin_sound_hp"   # cadena para audífonos (jack, USB o Bluetooth)
+HP_NODE_DESC = "Asuslin · Sonido espacial (audífonos)"
 STATUS_FILE = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or CONFIG_DIR, "asuslin-sound.json")
 AUTO_UNIT = "asuslin-sound-auto.service"
 AUTO_UNIT_FILE = os.path.join(os.path.dirname(UNIT_FILE), AUTO_UNIT)
@@ -209,7 +211,9 @@ def default_mode(key):
 
 def load_settings():
     # auto: elige el modo según lo que suena · boost: volumen extra (0–100) con el limitador
-    s = {"enabled": False, "mode": "music", "auto": True, "boost": 50, "correction": True, "modes": {}}
+    # headphones: aplicar también en audífonos (con su propia cadena binaural)
+    s = {"enabled": False, "mode": "music", "auto": True, "headphones": True, "boost": 50, "correction": True,
+         "modes": {}}
     try:
         with open(SETTINGS_FILE) as f:
             s.update(json.load(f))
@@ -265,11 +269,13 @@ def has_dsp():
     return os.path.exists(DSP_SO)
 
 
-def compute(settings, speaker_profile="generic", mode=None):
-    """Traduce los ajustes del usuario a valores de los nodos de la cadena."""
+def compute(settings, speaker_profile="generic", mode=None, device="speakers"):
+    """Traduce los ajustes del usuario a valores de los nodos de la cadena.
+    device: «speakers» (bocinas internas) o «headphones» (audífonos)."""
     m = settings["modes"][mode or settings["mode"]]
+    hp_dev = device == "headphones"
     prof = SPEAKER_PROFILES.get(speaker_profile, SPEAKER_PROFILES["generic"])
-    corr = prof["eq"] if settings.get("correction", True) else [0] * 10
+    corr = prof["eq"] if settings.get("correction", True) and not hp_dev else [0] * 10
     tone = TONES.get(m["tone"], TONES["balanced"])[1] or m["eq"]
     eq = [round(c + t, 2) for c, t in zip(corr, tone)]
     dsp = has_dsp()
@@ -283,6 +289,11 @@ def compute(settings, speaker_profile="generic", mode=None):
     bass = (5.0 if dsp else 8.0) * b   # dB de realce real; el resto lo ponen los graves virtuales
     voice = 7.0 * m["voice"] / 100
     hp = prof["hp"] if settings.get("correction", True) else 60.0
+    if hp_dev:
+        # Los audífonos sí reproducen los graves: sin corte, sin graves virtuales y sin
+        # cancelación de cruce (cada oído ya oye un solo canal). La espacialidad la da
+        # el efecto binaural, y no se sube el volumen para cuidar los oídos.
+        hp, width, amb, xtc, bass = 20.0, 1.0 + 0.3 * s, 0.10 * s, 0.0, 6.0 * b
 
     if dsp:
         # El limitador evita la saturación, así que no hace falta bajar la ganancia antes.
@@ -307,7 +318,8 @@ def compute(settings, speaker_profile="generic", mode=None):
         "pre_db": pre, "pre": 10 ** (pre / 20), "dsp": dsp,
         "xtc": xtc, "vbass": b, "vbass_freq": max(80.0, hp * 1.25),
         "leveler": 1.0 if m.get("leveler") else 0.0,
-        "boost": 8.0 * settings.get("boost", 50) / 100,
+        "boost": 0.0 if hp_dev else 8.0 * settings.get("boost", 50) / 100,
+        "device": device, "binaural": 0.35 + 0.65 * s if hp_dev else 0.0, "room": 0.9 * s if hp_dev else 0.0,
     }
 
 
@@ -320,8 +332,11 @@ def control_params(p):
         out += [(f"hp_{ch}:Freq", p["hp"]), (f"bass_{ch}:Gain", p["bass"]), (f"out_{ch}:Gain 1", p["pre"])]
         out += [(f"eq{i}_{ch}:Gain", g) for i, g in enumerate(p["eq"])]
     if p["dsp"]:
-        out += [("lev:Amount", p["leveler"]), ("xtc:Amount", p["xtc"]),
-                ("vb:Amount", p["vbass"]), ("vb:Freq", p["vbass_freq"]), ("lim:Gain", p["boost"])]
+        out += [("lev:Amount", p["leveler"]), ("lim:Gain", p["boost"])]
+        if p["device"] == "headphones":
+            out += [("bin:Amount", p["binaural"]), ("bin:Room", p["room"])]
+        else:
+            out += [("xtc:Amount", p["xtc"]), ("vb:Amount", p["vbass"]), ("vb:Freq", p["vbass_freq"])]
     return out
 
 
@@ -338,7 +353,8 @@ def _node(kind, name, label, control=None, config=None, plugin=None):
     return s + " }"
 
 
-def build_conf(p, target_sink, node_name=NODE_NAME):
+def _module(p, node_name, desc, smart):
+    """Un módulo filter-chain con la cadena completa para p["device"]."""
     ctl = {}
     for k, v in control_params(p):
         node, port = k.split(":", 1)
@@ -390,43 +406,38 @@ def build_conf(p, target_sink, node_name=NODE_NAME):
 
     inputs, outputs = ["in_l:In", "in_r:In"], ["out_l:Out", "out_r:Out"]
     if p["dsp"]:
-        # nivelador → (cadena) → virtualizador → graves virtuales → limitador
+        # bocinas:    nivelador → (cadena) → virtualizador → graves virtuales → limitador
+        # audífonos:  nivelador → (cadena) → binaural → limitador
         nodes += [
-            _node("ladspa", "lev", "asuslin_leveler", {"Target": -20.0, "Max gain": 9.0, **ctl["lev"]}, plugin=DSP_SO),
-            _node("ladspa", "xtc", "asuslin_xtc", {"Delay": 0.15, **ctl["xtc"]}, plugin=DSP_SO),
-            _node("ladspa", "vb", "asuslin_vbass", ctl["vb"], plugin=DSP_SO),
+            _node("ladspa", "lev", "asuslin_leveler",
+                  {"Target": -20.0, "Max gain": 6.0 if p["device"] == "headphones" else 9.0, **ctl["lev"]},
+                  plugin=DSP_SO),
             _node("ladspa", "lim", "asuslin_limiter", {"Ceiling": -1.0, "Release": 0.08, **ctl["lim"]},
                   plugin=DSP_SO),
         ]
+        if p["device"] == "headphones":
+            nodes.append(_node("ladspa", "bin", "asuslin_binaural", ctl["bin"], plugin=DSP_SO))
+            post = ["bin"]
+        else:
+            nodes += [_node("ladspa", "xtc", "asuslin_xtc", {"Delay": 0.15, **ctl["xtc"]}, plugin=DSP_SO),
+                      _node("ladspa", "vb", "asuslin_vbass", ctl["vb"], plugin=DSP_SO)]
+            post = ["xtc", "vb"]
         L(("lev:Out L", "in_l:In"))
         L(("lev:Out R", "in_r:In"))
-        L(("out_l:Out", "xtc:In L"))
-        L(("out_r:Out", "xtc:In R"))
-        for ch in "LR":
-            L((f"xtc:Out {ch}", f"vb:In {ch}"))
-            L((f"vb:Out {ch}", f"lim:In {ch}"))
+        L(("out_l:Out", f"{post[0]}:In L"))
+        L(("out_r:Out", f"{post[0]}:In R"))
+        for a, b in zip(post, post[1:] + ["lim"]):
+            for ch in "LR":
+                L((f"{a}:Out {ch}", f"{b}:In {ch}"))
         inputs, outputs = ["lev:In L", "lev:In R"], ["lim:Out L", "lim:Out R"]
 
     nodes_s = "\n                    ".join(nodes)
     links_s = "\n                    ".join(f'{{ output = "{o}" input = "{i}" }}' for o, i in links)
-    target = (f'filter.smart.target = {{ node.name = "{target_sink}" }}' if target_sink else "")
-    return f"""# Generado por Asuslin: no lo edites a mano, se reescribe desde la app.
-context.properties = {{
-    log.level = 0
-}}
-context.spa-libs = {{
-    audio.convert.* = audioconvert/libspa-audioconvert
-    support.*       = support/libspa-support
-}}
-context.modules = [
-    {{ name = libpipewire-module-rt flags = [ ifexists nofail ] }}
-    {{ name = libpipewire-module-protocol-native }}
-    {{ name = libpipewire-module-client-node }}
-    {{ name = libpipewire-module-adapter }}
-    {{ name = libpipewire-module-filter-chain
+    smart_s = "\n                ".join(smart)
+    return f"""    {{ name = libpipewire-module-filter-chain
         args = {{
-            node.description = "{NODE_DESC}"
-            media.name       = "{NODE_DESC}"
+            node.description = "{desc}"
+            media.name       = "{desc}"
             filter.graph = {{
                 nodes = [
                     {nodes_s}
@@ -443,15 +454,42 @@ context.modules = [
                 node.name   = "{node_name}"
                 media.class = Audio/Sink
                 filter.smart = true
-                filter.smart.name = "asuslin-sound"
-                {target}
+                {smart_s}
             }}
             playback.props = {{
                 node.name    = "{node_name}.output"
                 node.passive = true
             }}
         }}
-    }}
+    }}"""
+
+
+def build_conf(settings, speaker_profile, target_sink, mode=None, node_name=NODE_NAME, hp_node_name=HP_NODE_NAME):
+    """Configuración de PipeWire: cadena de bocinas y, con el plugin, la de audífonos.
+    La de audífonos empieza desactivada; el servicio automático la conecta a los audífonos
+    que estén sonando (por los metadatos «filters» de WirePlumber)."""
+    mods = [_module(compute(settings, speaker_profile, mode), node_name, NODE_DESC,
+                    ['filter.smart.name = "asuslin-sound"']
+                    + ([f'filter.smart.target = {{ node.name = "{target_sink}" }}'] if target_sink else []))]
+    if has_dsp():
+        mods.append(_module(compute(settings, speaker_profile, mode, "headphones"), hp_node_name, HP_NODE_DESC,
+                            ['filter.smart.name = "asuslin-sound-hp"', "filter.smart.disabled = true",
+                             'filter.smart.target = { node.name = "asuslin-sin-audifonos" }']))
+    mods_s = "\n".join(mods)
+    return f"""# Generado por Asuslin: no lo edites a mano, se reescribe desde la app.
+context.properties = {{
+    log.level = 0
+}}
+context.spa-libs = {{
+    audio.convert.* = audioconvert/libspa-audioconvert
+    support.*       = support/libspa-support
+}}
+context.modules = [
+    {{ name = libpipewire-module-rt flags = [ ifexists nofail ] }}
+    {{ name = libpipewire-module-protocol-native }}
+    {{ name = libpipewire-module-client-node }}
+    {{ name = libpipewire-module-adapter }}
+{mods_s}
 ]
 """
 
@@ -541,20 +579,85 @@ def classify_stream(props):
     return None, None
 
 
-def playing_streams(sink_name=NODE_NAME):
+def playing_streams(sink_names=(NODE_NAME, HP_NODE_NAME)):
     """Streams que están sonando (no en pausa) hacia el sonido espacial."""
     try:
         out = subprocess.run(["pactl", "--format=json", "list", "sink-inputs"], capture_output=True,
                              timeout=3).stdout.decode("utf-8", "replace")
         sinks = subprocess.run(["pactl", "--format=json", "list", "sinks", "short"], capture_output=True,
                                timeout=3).stdout.decode("utf-8", "replace")
-        target = next((x["index"] for x in json.loads(sinks or "[]") if x.get("name") == sink_name), None)
+        targets = {x["index"] for x in json.loads(sinks or "[]") if x.get("name") in sink_names}
         items = json.loads(out or "[]")
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return []
     return [i["properties"] for i in items
-            if i.get("sink") == target and not i.get("corked")
+            if i.get("sink") in targets and not i.get("corked")
             and not str(i["properties"].get("node.name", "")).startswith(NODE_NAME)]
+
+
+# ───────────────────────── audífonos ─────────────────────────
+
+HP_WORDS = ("headphone", "headset", "auricular", "audífono", "audifono", "earbud", "hands-free", "handsfree")
+# tipos (device.form_factor) que no son audífonos
+NOT_HP_FORMS = ("speaker", "portable", "car", "hifi", "tv", "monitor", "computer", "internal")
+
+
+def current_output():
+    """(nombre, descripción, tipo) de la salida activa. tipo: speakers | headphones | other."""
+    try:
+        default = subprocess.run(["pactl", "get-default-sink"], capture_output=True, text=True,
+                                 timeout=3).stdout.strip()
+        out = subprocess.run(["pactl", "--format=json", "list", "sinks"], capture_output=True,
+                             timeout=3).stdout.decode("utf-8", "replace")
+        sinks = json.loads(out or "[]")
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None, None, "other"
+    for sk in sinks:
+        if sk.get("name") != default:
+            continue
+        p = sk.get("properties", {})
+        desc = sk.get("description") or default
+        port = sk.get("active_port") or ""
+        port_desc = next((x.get("description", "") for x in sk.get("ports", []) if x.get("name") == port), "")
+        form = (p.get("device.form_factor") or "").lower()
+        icon_ = (p.get("device.icon_name") or "").lower()
+        text = f"{default} {port} {port_desc} {form} {icon_}".lower()
+        bt = p.get("device.bus") == "bluetooth" or default.startswith("bluez_output")
+        if form in ("headphone", "headset", "hands-free", "earbuds") or any(w in text for w in HP_WORDS):
+            return default, desc, "headphones"
+        not_hp = form in NOT_HP_FORMS or "speaker" in icon_
+        if bt and not not_hp:
+            return default, desc, "headphones"  # casi todo lo Bluetooth sin tipo son audífonos
+        # Adaptadores USB-C a jack, DACs y diademas USB casi nunca dicen que son audífonos:
+        # una salida USB cuenta como audífonos salvo que diga ser bocina o monitor.
+        if p.get("device.bus") == "usb" and "hdmi" not in text and \
+                not not_hp and \
+                not any(w in desc.lower() for w in ("speaker", "bocina", "monitor", " tv")):
+            return default, desc, "headphones"
+        if "speaker" in text and p.get("device.api") == "alsa":
+            return default, desc, "speakers"
+        return default, desc, "other"
+    return default or None, default, "other"
+
+
+def route_headphones(target):
+    """Conecta la cadena de audífonos a `target` (nombre del sink) o la desactiva con None.
+    Usa los metadatos «filters» de WirePlumber, que reacomoda los enlaces al momento."""
+    nid = node_id(HP_NODE_NAME)
+    if not nid:
+        return False
+    cmds = [["pw-metadata", "-n", "filters", nid, "filter.smart.disabled", "false" if target else "true",
+             "Spa:String:JSON"]]
+    if target:
+        cmds.insert(0, ["pw-metadata", "-n", "filters", nid, "filter.smart.target",
+                        json.dumps({"node.name": target}), "Spa:String:JSON"])
+    ok = True
+    for c in cmds:
+        try:
+            ok &= subprocess.run(c, capture_output=True, timeout=3).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            ok = False
+    return ok
 
 
 def detect_content(streams):
@@ -590,26 +693,15 @@ def _write_status(**st):
 
 
 def auto_daemon():
-    """Servicio asuslin-sound-auto: escucha a PipeWire y cambia de modo según lo que suena."""
+    """Servicio asuslin-sound-auto. Escucha a PipeWire y:
+    - conecta la cadena de audífonos cuando la salida activa son audífonos;
+    - en modo automático, elige el modo según lo que suena."""
     import select
     import time
     spk_profile = detect_speakers()["profile"]
-    current, applied_key = None, None
+    current, applied_key, routed = None, None, ("?", None)
     proc, last_check, cfg_mtime = None, 0.0, 0.0
     while True:
-        try:
-            mtime = os.path.getmtime(SETTINGS_FILE)
-        except OSError:
-            mtime = 0.0
-        cfg = load_settings()
-        if not cfg.get("auto"):
-            if proc:
-                proc.kill()
-                proc = None
-            current = applied_key = None
-            _write_status(auto=False)
-            time.sleep(3)
-            continue
         if proc is None:
             proc = subprocess.Popen(["pactl", "subscribe"], stdout=subprocess.PIPE, text=True)
         ready, _, _ = select.select([proc.stdout], [], [], 4.0)
@@ -618,22 +710,48 @@ def auto_daemon():
             line = proc.stdout.readline()
             if not line:  # pactl terminó (p. ej. se reinició PipeWire)
                 proc = None
+                routed = ("?", None)
                 time.sleep(1)
                 continue
-            event = "sink-input" in line
+            # sink-input: algo empezó/dejó de sonar · sink/server: se conectaron audífonos o cambió la salida
+            event = any(w in line for w in ("sink-input", "'change' on sink", "'new' on sink", "'remove' on sink",
+                                            "on server"))
+        try:
+            mtime = os.path.getmtime(SETTINGS_FILE)
+        except OSError:
+            mtime = 0.0
         now = time.monotonic()
         if not (event or now - last_check > 4 or mtime != cfg_mtime):
             continue
-        time.sleep(0.3)  # deja que lleguen las propiedades del stream nuevo
+        time.sleep(0.3)  # deja que lleguen las propiedades nuevas
+        while select.select([proc.stdout], [], [], 0)[0]:  # descarta los eventos acumulados
+            if not proc.stdout.readline():
+                break
         last_check, cfg_mtime = now, mtime
-        mode, why = detect_content(playing_streams())
-        if mode:
-            current = mode
-        mode = current or cfg["mode"]
-        key = (mode, mtime)
+        cfg = load_settings()
+
+        # 1) audífonos
+        out_name, out_desc, out_kind = current_output()
+        want = out_name if (out_kind == "headphones" and cfg.get("headphones", True) and has_dsp()) else None
+        hp_nid = node_id(HP_NODE_NAME)
+        if (hp_nid, want) != routed and route_headphones(want):
+            routed = (hp_nid, want)
+
+        # 2) modo
+        why = None
+        if cfg.get("auto"):
+            mode, why = detect_content(playing_streams())
+            if mode:
+                current = mode
+            mode = current or cfg["mode"]
+        else:
+            current = None
+            mode = cfg["mode"]
+        key = (mode, mtime, hp_nid)
         if key != applied_key and set_live(cfg, spk_profile, mode=mode):
             applied_key = key
-        _write_status(auto=True, mode=mode, why=why or "", playing=bool(why))
+        _write_status(auto=bool(cfg.get("auto")), mode=mode, why=why or "", playing=bool(why),
+                      output=out_kind, output_name=out_desc or "", headphones_active=bool(want))
 
 
 AUTO_UNIT_TEXT = f"""[Unit]
@@ -673,7 +791,7 @@ def available():
 def write_files(settings, speaker_profile, sink):
     os.makedirs(CONFIG_DIR, exist_ok=True)
     with open(PW_CONF, "w") as f:
-        f.write(build_conf(compute(settings, speaker_profile), sink))
+        f.write(build_conf(settings, speaker_profile, sink))
     os.makedirs(os.path.dirname(UNIT_FILE), exist_ok=True)
     with open(UNIT_FILE, "w") as f:
         f.write(UNIT)
@@ -698,27 +816,33 @@ def is_running():
     return _systemctl("is-active", UNIT_NAME).stdout.strip() == "active"
 
 
-def node_id():
+def node_id(name=NODE_NAME):
     try:
         out = subprocess.run(["pw-cli", "ls", "Node"], capture_output=True, text=True, timeout=3).stdout
     except (OSError, subprocess.TimeoutExpired):
         return None
     for block in re.split(r"\n(?=\s*id \d+,)", out):
-        if re.search(rf'node\.name = "{NODE_NAME}"', block):
+        if re.search(rf'node\.name = "{name}"', block):
             m = re.search(r"id (\d+),", block)
             return m and m.group(1)
     return None
 
 
 def set_live(settings, speaker_profile, nid=None, mode=None):
-    """Aplica los ajustes sin reiniciar el audio. Devuelve False si el nodo no existe."""
-    nid = nid or node_id()
-    if not nid:
-        return False
-    params = " ".join(f'"{k}" {v:.5f}' for k, v in control_params(compute(settings, speaker_profile, mode)))
-    r = subprocess.run(["pw-cli", "set-param", nid, "Props", f"{{ params = [ {params} ] }}"],
-                       capture_output=True, text=True, timeout=3)
-    return r.returncode == 0
+    """Aplica los ajustes a las dos cadenas sin reiniciar el audio.
+    Devuelve False si la cadena de bocinas no existe."""
+    ok = False
+    for name, device in ((NODE_NAME, "speakers"), (HP_NODE_NAME, "headphones")):
+        n = (nid if name == NODE_NAME else None) or node_id(name)
+        if not n:
+            continue
+        params = " ".join(f'"{k}" {v:.5f}'
+                          for k, v in control_params(compute(settings, speaker_profile, mode, device)))
+        r = subprocess.run(["pw-cli", "set-param", n, "Props", f"{{ params = [ {params} ] }}"],
+                           capture_output=True, text=True, timeout=3)
+        if name == NODE_NAME:
+            ok = r.returncode == 0
+    return ok
 
 
 def easyeffects_running():

@@ -12,6 +12,9 @@
  *   asuslin_vbass    graves virtuales: crea armónicos de los graves que las bocinas
  *                    pequeñas no pueden reproducir; el oído «completa» la nota grave
  *   asuslin_limiter  limitador con anticipación: permite subir el volumen sin saturar
+ *   asuslin_binaural para audífonos: dos bocinas virtuales frente a ti (diferencia de
+ *                    tiempo y sombra de la cabeza entre oídos) y reflexiones de una
+ *                    habitación, para que el sonido no se quede «dentro de la cabeza»
  */
 #include <math.h>
 #include <stdlib.h>
@@ -92,6 +95,8 @@ typedef struct {
     biquad lp1, lp2, hp1, lp3; float env, vb_freq;
     /* limitador */
     float *xl, *xr, *e, *m; int L, pos; float env_g, sum;
+    /* binaural */
+    float *bl, *br; int blen, bpos; biquad sh_l, sh_r, rlp_l, rlp_r, rhp_l, rhp_r; int bin_init;
 } fx;
 
 static LADSPA_Handle instantiate(const LADSPA_Descriptor *d, unsigned long rate) {
@@ -109,6 +114,9 @@ static LADSPA_Handle instantiate(const LADSPA_Descriptor *d, unsigned long rate)
     f->m = calloc(f->L, sizeof(float));
     for (int i = 0; i < f->L; i++) f->e[i] = f->m[i] = 1.0f;
     f->sum = (float)f->L;
+    f->blen = (int)(0.045f * f->fs) + 2;      /* 45 ms para las reflexiones */
+    f->bl = calloc(f->blen, sizeof(float));
+    f->br = calloc(f->blen, sizeof(float));
     f->env_g = 1.0f;
     f->pow_env = 1e-6f;
     return f;
@@ -121,6 +129,7 @@ static void connect_port(LADSPA_Handle h, unsigned long p, LADSPA_Data *d) {
 static void cleanup(LADSPA_Handle h) {
     fx *f = h;
     free(f->dl); free(f->dr); free(f->xl); free(f->xr); free(f->e); free(f->m);
+    free(f->bl); free(f->br);
     free(f);
 }
 
@@ -258,6 +267,56 @@ static void run_limiter(LADSPA_Handle h, unsigned long n) {
     float s = 0; for (int k = 0; k < L; k++) s += f->m[k]; f->sum = s;
 }
 
+/* ── binaural para audífonos ──
+ * controles: Amount (0–1: bocinas virtuales), Room (0–1: habitación) */
+static const float REF_MS_L[] = {5.3f, 9.7f, 13.1f, 19.9f, 27.4f, 34.1f};
+static const float REF_MS_R[] = {6.1f, 10.9f, 14.3f, 21.7f, 25.9f, 36.7f};
+static const float REF_G[] = {0.50f, -0.42f, 0.35f, -0.28f, 0.22f, -0.16f};
+#define NREF 6
+
+static void run_binaural(LADSPA_Handle h, unsigned long n) {
+    fx *f = h;
+    float amount = CTL(0, 0), room = CTL(1, 0);
+    if (!f->bin_init) {
+        /* la cabeza tapa los agudos que llegan al oído contrario */
+        bq_set(&f->sh_l, 0, 1800.0f, 0.6f, f->fs); bq_set(&f->sh_r, 0, 1800.0f, 0.6f, f->fs);
+        bq_set(&f->rlp_l, 0, 5000.0f, 0.707f, f->fs); bq_set(&f->rlp_r, 0, 5000.0f, 0.707f, f->fs);
+        bq_set(&f->rhp_l, 1, 200.0f, 0.707f, f->fs); bq_set(&f->rhp_r, 1, 200.0f, 0.707f, f->fs);
+        f->bin_init = 1;
+    }
+    float c = 0.45f * amount;                       /* nivel del cruce entre oídos */
+    float g = 1.0f / (1.0f + 0.6f * c);             /* compensa lo que suma el cruce */
+    float rg = 0.22f * room;
+    int itd = (int)(0.00027f * f->fs + 0.5f);       /* 0.27 ms: bocinas a ±30° */
+    int rl[NREF], rr[NREF];
+    for (int k = 0; k < NREF; k++) {
+        rl[k] = (int)(REF_MS_L[k] * 0.001f * f->fs);
+        rr[k] = (int)(REF_MS_R[k] * 0.001f * f->fs);
+    }
+    for (unsigned long i = 0; i < n; i++) {
+        float l = IN_L[i], r = IN_R[i];
+        f->bl[f->bpos] = l; f->br[f->bpos] = r;
+        int p = f->bpos - itd; if (p < 0) p += f->blen;
+        float xl = bq_run(&f->sh_l, f->br[p]);      /* lo que oye el izquierdo de la bocina derecha */
+        float xr = bq_run(&f->sh_r, f->bl[p]);
+        float el = 0, er = 0;
+        if (rg > 0) {
+            for (int k = 0; k < NREF; k++) {
+                int a = f->bpos - rl[k]; if (a < 0) a += f->blen;
+                int b = f->bpos - rr[k]; if (b < 0) b += f->blen;
+                /* cada reflexión mezcla los dos canales, con más del propio */
+                el += REF_G[k] * (0.7f * f->bl[a] + 0.3f * f->br[a]);
+                er += REF_G[k] * (0.7f * f->br[b] + 0.3f * f->bl[b]);
+            }
+            el = bq_run(&f->rhp_l, bq_run(&f->rlp_l, el)) * rg;
+            er = bq_run(&f->rhp_r, bq_run(&f->rlp_r, er)) * rg;
+        }
+        if (++f->bpos >= f->blen) f->bpos = 0;
+        OUT_L[i] = (l + c * xl) * g + el;
+        OUT_R[i] = (r + c * xr) * g + er;
+    }
+}
+
 /* ── descriptores ── */
 static const char *const names_lev[] = {"In L", "In R", "Out L", "Out R", "Amount", "Target", "Max gain"};
 static const char *const names_xtc[] = {"In L", "In R", "Out L", "Out R", "Amount", "Delay"};
@@ -271,6 +330,9 @@ static const LADSPA_PortRangeHint h_xtc[] = {{0}, {0}, {0}, {0},
     {H_BOUND | H_DEF_0, 0, 0.9f}, {H_BOUND | H_DEF_MIN, 0.05f, 1.0f}};
 static const LADSPA_PortRangeHint h_vb[] = {{0}, {0}, {0}, {0},
     {H_BOUND | H_DEF_0, 0, 1}, {H_BOUND | H_DEF_MID, 40, 300}};
+static const char *const names_bin[] = {"In L", "In R", "Out L", "Out R", "Amount", "Room"};
+static const LADSPA_PortRangeHint h_bin[] = {{0}, {0}, {0}, {0},
+    {H_BOUND | H_DEF_0, 0, 1}, {H_BOUND | H_DEF_0, 0, 1}};
 static const LADSPA_PortRangeHint h_lim[] = {{0}, {0}, {0}, {0},
     {H_BOUND | H_DEF_0, 0, 12}, {H_BOUND | H_DEF_0, -12, 0}, {H_BOUND | H_DEF_MIN, 0.01f, 1}};
 
@@ -283,6 +345,7 @@ static const LADSPA_Descriptor descs[] = {
     DESC(0x41534c02, "asuslin_xtc", "Asuslin virtualizador", 6, pd6, names_xtc, h_xtc, run_xtc),
     DESC(0x41534c03, "asuslin_vbass", "Asuslin graves virtuales", 6, pd6, names_vb, h_vb, run_vbass),
     DESC(0x41534c04, "asuslin_limiter", "Asuslin limitador", 7, pd7, names_lim, h_lim, run_limiter),
+    DESC(0x41534c05, "asuslin_binaural", "Asuslin binaural", 6, pd6, names_bin, h_bin, run_binaural),
 };
 
 __attribute__((visibility("default")))

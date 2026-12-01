@@ -1539,8 +1539,8 @@ class SonidoPage(Page):
         # ── Encendido ──
         g = Adw.PreferencesGroup(
             title="Sonido espacial",
-            description="Sonido envolvente, graves y voces más claras para las bocinas. Funciona solo con "
-                        "Asuslin y PipeWire, sin EasyEffects. Audífonos, Bluetooth y HDMI no se modifican.")
+            description="Sonido envolvente, graves y voces más claras para las bocinas y los audífonos. "
+                        "Funciona solo con Asuslin y PipeWire, sin EasyEffects. HDMI no se modifica.")
         self.sw = Adw.SwitchRow(title="Activar sonido espacial")
         self.sw.add_prefix(Gtk.Image.new_from_icon_name(icon("audio-speakers-symbolic")))
         self.state_pill = pill("…", "off")
@@ -1556,7 +1556,7 @@ class SonidoPage(Page):
         self.boost = None
         if AU.has_dsp():
             row = Adw.ActionRow(title="Volumen extra",
-                                subtitle="Más fuerte sin distorsión: un limitador evita que el sonido sature")
+                                subtitle="Solo bocinas: más fuerte sin distorsión gracias a un limitador")
             row.add_prefix(Gtk.Image.new_from_icon_name("audio-volume-high-symbolic"))
             self.boost = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 5)
             self.boost.set_draw_value(False)
@@ -1569,6 +1569,17 @@ class SonidoPage(Page):
             row.add_suffix(self.boost)
             self.boost.connect("value-changed", self._on_boost)
             g.add(row)
+        self.hp = None
+        if AU.has_dsp():
+            self.hp = Adw.SwitchRow(
+                title="También en audífonos",
+                subtitle="Sonido binaural: los audífonos suenan como bocinas frente a ti. "
+                         "Con jack, adaptador USB-C o Bluetooth; no sube el volumen.")
+            self.hp.add_prefix(Gtk.Image.new_from_icon_name(icon("audio-headphones-symbolic",
+                                                                 "audio-headset-symbolic")))
+            self.hp.set_active(self.cfg.get("headphones", True))
+            self.hp.connect("notify::active", self._on_hp)
+            g.add(self.hp)
         self.ee_row = Adw.ActionRow(
             title="EasyEffects está abierto",
             subtitle="Procesaría el sonido otra vez encima de Asuslin. Ciérralo para usar el sonido espacial.")
@@ -1703,6 +1714,9 @@ class SonidoPage(Page):
         self.modes_group.set_sensitive(on)
         self.adj_group.set_sensitive(on)
         self.corr.set_sensitive(on)
+        if self.hp:
+            self.hp.set_sensitive(on)
+            self.hp.set_active(self.cfg.get("headphones", True))
         self._quiet = False
 
     def _changed(self, restart=False):
@@ -1770,6 +1784,11 @@ class SonidoPage(Page):
         self._changed()
         self.refresh()
 
+    def _on_hp(self, row, _):
+        if not self._quiet:
+            self.cfg["headphones"] = row.get_active()
+            self._changed()  # el servicio automático conecta o desconecta los audífonos
+
     def _on_lev(self, row, _):
         if not self._quiet:
             self._mode()["leveler"] = row.get_active()
@@ -1835,16 +1854,24 @@ class SonidoPage(Page):
             set_pill(self.state_pill, "Detenido", "bad")
             self.sw.set_subtitle("El servicio no está corriendo: apágalo y vuelve a encenderlo")
             return
-        default = run(["pactl", "get-default-sink"])
-        if self.spk["sink"] and default and default != self.spk["sink"] and default != AU.NODE_NAME:
+        st = AU.read_status()
+        mode_txt = f"modo {AU.MODES[self.view_mode]['name']}" + (" (automático)" if self.cfg.get("auto") else "")
+        kind = st.get("output")
+        if kind == "headphones" and st.get("headphones_active"):
+            set_pill(self.state_pill, "Audífonos", "ok")
+            self.sw.set_subtitle(f"{st.get('output_name', 'Audífonos')} · {mode_txt}")
+        elif kind == "headphones":
             set_pill(self.state_pill, "En espera", "warn")
-            self.sw.set_subtitle("Ahora suena otra salida (audífonos, Bluetooth o HDMI): se aplica solo a las bocinas")
+            self.sw.set_subtitle(f"Suenan los audífonos ({st.get('output_name', '')}): "
+                                 "activa «También en audífonos» para aplicarlo")
+        elif kind == "other":
+            set_pill(self.state_pill, "En espera", "warn")
+            self.sw.set_subtitle(f"Ahora suena {st.get('output_name') or 'otra salida'} (HDMI u otra): "
+                                 "se aplica a las bocinas y audífonos")
         else:
             set_pill(self.state_pill, "Activo", "ok")
-            self.sw.set_subtitle(f"Modo {AU.MODES[self.view_mode]['name']}"
-                                 + (" (automático)" if self.cfg.get("auto") else ""))
+            self.sw.set_subtitle(f"Bocinas · {mode_txt}")
         if self.cfg.get("auto"):
-            st = AU.read_status()
             mode = st.get("mode")
             if mode in AU.MODES and mode != self.view_mode:
                 self.view_mode = mode
