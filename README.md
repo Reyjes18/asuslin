@@ -33,8 +33,8 @@ En Windows, las laptops ASUS traen una app para cuidar la batería, cambiar el m
 | ![Información del sistema](docs/screenshots/sistema.png) | ![Batería: salud, ciclos y límite de carga](docs/screenshots/bateria.png) |
 | **Energía y ventilador** | **Pantalla y colores** |
 | ![Modos de energía, ventilador y temperaturas](docs/screenshots/energia.png) | ![Protección OLED y ajustes de pantalla](docs/screenshots/pantalla.png) |
-| **Modos de color** | |
-| ![Panel detectado, gamas que cubre y modo de color manual](docs/screenshots/colores.png) | |
+| **Modos de color** | **Sonido** |
+| ![Panel detectado, gamas que cubre y modo de color manual](docs/screenshots/colores.png) | ![Bocinas detectadas, sonido espacial y modo automático](docs/screenshots/sonido.png) |
 
 ## Funciones
 
@@ -77,6 +77,17 @@ Modelo, versión de BIOS, procesador, gráficos (integrada y dedicada), RAM en u
 > - **El Pixel Refresh no aparece si la ventana activa está en pantalla completa**, para no cortar videos ni juegos. Mientras ves un video en pantalla completa, esa protección no actúa.
 > - **No sustituye a los ajustes del sistema**: usa tema oscuro, brillo moderado, ocultar la barra o el dock si puedes y deja que la pantalla se apague sola.
 - **Luz nocturna** con control de calidez.
+
+### 🔊 Sonido
+- **Detecta tus bocinas**: modelo, chip de audio, amplificadores inteligentes (Cirrus Logic CS35L41/CS35L56, TI TAS2781…) y cuántas bocinas tienes. La certificación (por ejemplo **Harman Kardon** en las Zenbook) se deduce del modelo, porque el hardware no la reporta.
+- **Sonido espacial** propio de Asuslin, **sin EasyEffects** ni plugins extra: solo PipeWire.
+  - **Modo automático**: detecta qué se está reproduciendo y elige el modo solo. Usa el programa (Spotify, mpv, Steam, Discord…), el rol del audio y, en navegadores, el título de la pestaña (YouTube, Netflix, Crunchyroll, Google Meet…). Si suenan varias cosas, gana la más importante: una llamada le gana a la música de fondo.
+  - **Modos**: Música, Películas, Juegos y Voz, cada uno con sus propios ajustes.
+  - **Espacialidad** (virtualizador que cancela el cruce entre bocinas, más escenario y ambiente), **Graves** (realce más *graves virtuales*: armónicos que hacen «oír» las notas que una bocina pequeña no puede reproducir), **Claridad de voz**, **Nivelador de volumen** y **Ecualizador** (Equilibrado, Cálido, Detallado o personalizado de 10 bandas).
+  - **Volumen extra** de hasta +8 dB sin distorsión, gracias a un limitador con anticipación.
+  - **Corrección para tus bocinas** según su tipo (Harman Kardon, laptop gamer o genérica).
+  - Solo se aplica a las bocinas: audífonos, Bluetooth y HDMI suenan sin cambios. Los ajustes se aplican al instante, sin cortar el audio.
+  - Si EasyEffects está abierto, Asuslin avisa y ofrece cerrarlo (procesarían el sonido dos veces).
 
 ### 🔌 Dispositivos
 Revisa de un vistazo si funcionan la pantalla, el teclado (con control de su luz), el touchpad, las bocinas, el micrófono, la cámara, el Wi-Fi, el Bluetooth, el lector de huellas, la batería, el cargador y el disco. También muestra lo que tienes conectado por USB.
@@ -137,12 +148,13 @@ Si lo pruebas en otro modelo (Vivobook, ROG, TUF, ProArt…), [abre un issue](ht
 
 ## Cómo funciona
 
-- **Es un solo archivo de Python** (`asuslin.py`) con GTK 4 y libadwaita. No corre nada en segundo plano; lo único que instala en el sistema es el servicio `asuslin-charge-limit`, que aplica tu límite de carga al encender y al despertar, la primera vez que lo cambias.
+- **Está hecho en Python** (`asuslin.py` más los módulos de color y sonido) con GTK 4 y libadwaita. La app no corre en segundo plano; lo único que instala es el servicio de sistema `asuslin-charge-limit`, que aplica tu límite de carga al encender y al despertar (la primera vez que lo cambias), y, si activas el sonido espacial, el servicio de usuario `asuslin-sound`.
 - **No necesita root.** Se comunica por D-Bus con servicios estándar de Linux (UPower, power-profiles, colord, fprintd) y lee la información de `/sys`. Solo pide contraseña al cambiar el límite de carga. **No necesita `asusctl`**; si lo tienes instalado, su servicio `asusd` también controla el límite y puede cambiarlo.
 - **Modos de color** (`asuslin_color.py`): en GNOME 51 el color de la pantalla se controla en dos partes, y Asuslin usa las dos:
   - **La gama** la decide el *modo de color* del monitor en mutter: `default` usa toda la gama del panel y `sdr-native` convierte a sRGB exacto con los primarios del EDID. Asuslin lo cambia por D-Bus (`org.gnome.Mutter.DisplayConfig`) sin tocar la resolución, la escala ni los Hz.
   - **El tono y el contraste** salen de la curva de calibración (VCGT) del perfil ICC asignado en `colord`. Mutter la carga en la tabla `GAMMA_LUT` de la tarjeta de video. Asuslin genera ese perfil con LittleCMS: ganancias R/G/B en luz lineal para la temperatura y una curva S para el modo Vívido. Al elegir *Normal* o *Restablecer*, vuelve el perfil original que GNOME creó para tu pantalla.
   - Mutter 51 ignora la matriz de colores del perfil ICC, así que **no se puede imitar DCI-P3 ni Adobe RGB**. Por eso Asuslin solo ofrece lo que GNOME de verdad aplica.
+- **Sonido espacial** (`asuslin_audio.py` + `asuslin_dsp.c`): arma una cadena de `filter-chain` de PipeWire con sus bloques integrados (biquads, mezcladores y retardos) más un plugin LADSPA propio, que `install.sh` compila con `gcc`, con el nivelador, el virtualizador (solo procesa los lados, así que las voces del centro no cambian), los graves virtuales y el limitador. Sin `gcc` funciona igual, solo que sin esos cuatro efectos. La cadena corre en su propio proceso con el servicio de usuario `asuslin-sound.service`, y `asuslin-sound-auto.service` (un script de Python que escucha `pactl subscribe`) cambia de modo según lo que suena. Se registra en WirePlumber como *filtro inteligente* (`filter.smart`) apuntando al sink de las bocinas, así que solo procesa lo que va a ellas. El efecto espacial separa el sonido en centro (M) y lados (S): ensancha los lados arriba de 200 Hz (los graves quedan al centro) y agrega un ambiente con retardos distintos en cada canal; la claridad de voz realza el centro alrededor de 2.8 kHz. Los cambios se envían en vivo con `pw-cli set-param`. Se necesita PipeWire 1.2 o más nuevo y WirePlumber 0.5.
 - El cuidado OLED es una extensión pequeña de GNOME Shell (`extension/`). El Pixel Refresh usa el monitor de inactividad de mutter. La extensión lee su configuración de `~/.config/oled-pixel-shift.json` y aplica los cambios al instante.
 
 ## Ideas para el futuro
@@ -159,7 +171,7 @@ Si lo pruebas en otro modelo (Vivobook, ROG, TUF, ProArt…), [abre un issue](ht
 
 > **Beta — only tested on an ASUS Zenbook 14 OLED (UM3402YA) with Fedora 45 and GNOME 51.** Other models, distros or desktops may have bugs. Use at your own risk and please report issues.
 
-**Asuslin** is a GTK 4 / libadwaita control center for ASUS laptops on Linux (UI in Spanish for now). It shows battery health and charge cycles, sets the charge limit, switches power/fan profiles, shows temperatures and fan RPM, adds OLED care for GNOME (pixel shift and an idle pixel-refresh screen — it lowers the risk of burn-in but cannot prevent it, and it is not the manufacturer's hardware panel refresh), reads the panel's EDID and offers color modes (Normal, Vivid, accurate sRGB on wide-gamut panels, Eye care, Manual temperature + RGB gains) using mutter's monitor color mode plus generated ICC VCGT curves and checks the status of every device. Install it with `./install.sh` (no root needed). It does not need asusctl: the charge limit is written to the kernel's asus-wmi driver and re-applied at boot and resume by a tiny systemd service.
+**Asuslin** is a GTK 4 / libadwaita control center for ASUS laptops on Linux (UI in Spanish for now). It shows battery health and charge cycles, sets the charge limit, switches power/fan profiles, shows temperatures and fan RPM, adds OLED care for GNOME (pixel shift and an idle pixel-refresh screen — it lowers the risk of burn-in but cannot prevent it, and it is not the manufacturer's hardware panel refresh), reads the panel's EDID and offers color modes (Normal, Vivid, accurate sRGB on wide-gamut panels, Eye care, Manual temperature + RGB gains) using mutter's monitor color mode plus generated ICC VCGT curves detects the laptop speakers (amplifiers, codec, Harman Kardon certification by model) and adds its own spatial sound for the speakers (modes, width, bass, voice clarity, 10-band EQ) built only on PipeWire's filter-chain — no EasyEffects — and checks the status of every device. Install it with `./install.sh` (no root needed). It does not need asusctl: the charge limit is written to the kernel's asus-wmi driver and re-applied at boot and resume by a tiny systemd service.
 
 ## Licencia
 

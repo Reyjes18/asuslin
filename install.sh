@@ -29,6 +29,16 @@ fi
 echo "==> Instalando la app…"
 install -Dm755 asuslin.py "$DATA/asuslin/asuslin.py"
 install -Dm644 asuslin_color.py "$DATA/asuslin/asuslin_color.py"
+install -Dm644 asuslin_audio.py "$DATA/asuslin/asuslin_audio.py"
+# Efectos de sonido propios (nivelador, virtualizador, graves virtuales y limitador)
+if command -v cc >/dev/null && cc -O2 -shared -fPIC -o "$DATA/asuslin/asuslin_dsp.so" asuslin_dsp.c -lm; then
+    :
+else
+    rm -f "$DATA/asuslin/asuslin_dsp.so"
+    echo "⚠️  No se pudo compilar asuslin_dsp.c: el sonido espacial funcionará sin limitador,"
+    echo "    nivelador, virtualizador ni graves virtuales. Instala gcc y vuelve a correr install.sh"
+    echo "    (Fedora: sudo dnf install gcc · Ubuntu: sudo apt install gcc · Arch: sudo pacman -S gcc)"
+fi
 mkdir -p "$BIN"
 ln -sf "$DATA/asuslin/asuslin.py" "$BIN/asuslin"
 install -Dm644 "data/$APP_ID.svg" "$DATA/icons/hicolor/scalable/apps/$APP_ID.svg"

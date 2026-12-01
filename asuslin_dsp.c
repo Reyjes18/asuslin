@@ -1,0 +1,291 @@
+// SPDX-License-Identifier: MIT
+/*
+ * Efectos de sonido de Asuslin: plugin LADSPA que carga el filter-chain de PipeWire.
+ * No depende de nada: el install.sh lo compila con
+ *     gcc -O2 -shared -fPIC -o asuslin_dsp.so asuslin_dsp.c -lm
+ *
+ * Etiquetas (todas estéreo):
+ *   asuslin_leveler  nivelador de volumen: sube lo bajo y baja lo fuerte, sin «golpes»
+ *                    después de un silencio (la ganancia se congela mientras no suena nada)
+ *   asuslin_xtc      virtualizador: cancela el cruce entre bocinas para que el sonido
+ *                    salga de fuera de la laptop
+ *   asuslin_vbass    graves virtuales: crea armónicos de los graves que las bocinas
+ *                    pequeñas no pueden reproducir; el oído «completa» la nota grave
+ *   asuslin_limiter  limitador con anticipación: permite subir el volumen sin saturar
+ */
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ── ABI de LADSPA 1.1 (equivalente a ladspa.h, para no depender de ladspa-devel) ── */
+typedef float LADSPA_Data;
+typedef void *LADSPA_Handle;
+typedef int LADSPA_PortDescriptor;
+typedef struct { int HintDescriptor; LADSPA_Data LowerBound, UpperBound; } LADSPA_PortRangeHint;
+typedef struct LADSPA_Descriptor {
+    unsigned long UniqueID;
+    const char *Label;
+    int Properties;
+    const char *Name, *Maker, *Copyright;
+    unsigned long PortCount;
+    const LADSPA_PortDescriptor *PortDescriptors;
+    const char *const *PortNames;
+    const LADSPA_PortRangeHint *PortRangeHints;
+    void *ImplementationData;
+    LADSPA_Handle (*instantiate)(const struct LADSPA_Descriptor *, unsigned long);
+    void (*connect_port)(LADSPA_Handle, unsigned long, LADSPA_Data *);
+    void (*activate)(LADSPA_Handle);
+    void (*run)(LADSPA_Handle, unsigned long);
+    void (*run_adding)(LADSPA_Handle, unsigned long);
+    void (*set_run_adding_gain)(LADSPA_Handle, LADSPA_Data);
+    void (*deactivate)(LADSPA_Handle);
+    void (*cleanup)(LADSPA_Handle);
+} LADSPA_Descriptor;
+
+#define P_IN 0x1
+#define P_OUT 0x2
+#define P_CTL 0x4
+#define P_AUD 0x8
+#define AI (P_IN | P_AUD)
+#define AO (P_OUT | P_AUD)
+#define CI (P_IN | P_CTL)
+#define H_BOUND 0x3
+#define H_DEF_MIN 0x40
+#define H_DEF_MID 0xC0
+#define H_DEF_0 0x200
+#define H_DEF_1 0x240
+
+#define MAXPORTS 10
+
+/* ── utilidades ── */
+typedef struct { float b0, b1, b2, a1, a2, z1, z2; } biquad;
+
+static void bq_set(biquad *q, int hp, float f, float Q, float fs) {
+    float w = 2.0f * (float)M_PI * f / fs, cw = cosf(w), al = sinf(w) / (2.0f * Q), a0 = 1.0f + al;
+    if (hp) { q->b0 = (1 + cw) / 2; q->b1 = -(1 + cw); q->b2 = (1 + cw) / 2; }
+    else    { q->b0 = (1 - cw) / 2; q->b1 = 1 - cw;    q->b2 = (1 - cw) / 2; }
+    q->b0 /= a0; q->b1 /= a0; q->b2 /= a0;
+    q->a1 = -2 * cw / a0; q->a2 = (1 - al) / a0;
+}
+
+static inline float bq_run(biquad *q, float x) {
+    float y = q->b0 * x + q->z1;
+    q->z1 = q->b1 * x - q->a1 * y + q->z2;
+    q->z2 = q->b2 * x - q->a2 * y;
+    return y;
+}
+
+static inline float coef(float seconds, float fs) { return 1.0f - expf(-1.0f / (seconds * fs)); }
+static inline float db2lin(float db) { return powf(10.0f, db / 20.0f); }
+#define DENORMAL 1e-20f
+
+/* Cada efecto: 2 entradas, 2 salidas y hasta 4 controles */
+typedef struct {
+    float fs;
+    LADSPA_Data *port[MAXPORTS];
+    /* nivelador */
+    float pow_env, gain_db;
+    /* xtc */
+    biquad hp_l, hp_r, lp_l, lp_r;
+    float *dl, *dr; int dlen, dpos; float last_freq;
+    /* graves virtuales */
+    biquad lp1, lp2, hp1, lp3; float env, vb_freq;
+    /* limitador */
+    float *xl, *xr, *e, *m; int L, pos; float env_g, sum;
+} fx;
+
+static LADSPA_Handle instantiate(const LADSPA_Descriptor *d, unsigned long rate) {
+    (void)d;
+    fx *f = calloc(1, sizeof(fx));
+    if (!f) return NULL;
+    f->fs = (float)rate;
+    f->dlen = (int)(0.002f * f->fs) + 2;      /* hasta 2 ms de retardo para el xtc */
+    f->dl = calloc(f->dlen, sizeof(float));
+    f->dr = calloc(f->dlen, sizeof(float));
+    f->L = (int)(0.0015f * f->fs) + 1;        /* 1.5 ms de anticipación del limitador */
+    f->xl = calloc(f->L, sizeof(float));
+    f->xr = calloc(f->L, sizeof(float));
+    f->e = calloc(f->L, sizeof(float));
+    f->m = calloc(f->L, sizeof(float));
+    for (int i = 0; i < f->L; i++) f->e[i] = f->m[i] = 1.0f;
+    f->sum = (float)f->L;
+    f->env_g = 1.0f;
+    f->pow_env = 1e-6f;
+    return f;
+}
+
+static void connect_port(LADSPA_Handle h, unsigned long p, LADSPA_Data *d) {
+    if (p < MAXPORTS) ((fx *)h)->port[p] = d;
+}
+
+static void cleanup(LADSPA_Handle h) {
+    fx *f = h;
+    free(f->dl); free(f->dr); free(f->xl); free(f->xr); free(f->e); free(f->m);
+    free(f);
+}
+
+#define IN_L f->port[0]
+#define IN_R f->port[1]
+#define OUT_L f->port[2]
+#define OUT_R f->port[3]
+#define CTL(i, def) (f->port[4 + (i)] ? *f->port[4 + (i)] : (def))
+
+/* ── nivelador ──
+ * controles: Amount (0–1), Target (dBFS RMS), Max gain (dB) */
+static void run_leveler(LADSPA_Handle h, unsigned long n) {
+    fx *f = h;
+    float amount = CTL(0, 0), target = CTL(1, -20), maxg = CTL(2, 9);
+    float a_pow = coef(0.4f, f->fs);
+    float a_down = coef(0.12f, f->fs), a_up = coef(2.5f, f->fs), a_idle = coef(2.0f, f->fs);
+    float g = db2lin(f->gain_db);
+    for (unsigned long i = 0; i < n; i++) {
+        float l = IN_L[i], r = IN_R[i];
+        f->pow_env += a_pow * ((l * l + r * r) * 0.5f - f->pow_env) + DENORMAL;
+        if ((i & 15) == 0) {
+            float lvl = 10.0f * log10f(f->pow_env + 1e-12f);
+            /* Bajo −50 dB es silencio o ruido: no se sube nada y la ganancia regresa poco a poco
+             * a 0 dB, para que lo que suene después de una pausa no llegue con el volumen inflado. */
+            if (lvl <= -50.0f) {
+                f->gain_db -= f->gain_db * a_idle * 16.0f;
+            } else {
+                float want = (target - lvl) * amount;
+                if (want > maxg) want = maxg;
+                if (want < -maxg) want = -maxg;
+                float a = want < f->gain_db ? a_down : a_up;
+                f->gain_db += (want - f->gain_db) * a * 16.0f;
+            }
+            if (amount <= 0.0f) f->gain_db *= 0.99f;
+            g = db2lin(f->gain_db);
+        }
+        OUT_L[i] = l * g;
+        OUT_R[i] = r * g;
+    }
+}
+
+/* ── virtualizador (cancelación de cruce) ──
+ * controles: Amount (0–0.9), Delay (ms)
+ *
+ * Cada oído oye también la bocina contraria, un poco después y más apagada; eso junta
+ * el sonido en el centro de la laptop. Se cancela restando esa copia de forma recursiva.
+ * Solo se aplica a la parte estéreo (lados, S = (L−R)/2): en el centro (voces, M) la
+ * cancelación solo colorearía el sonido, así que el centro queda intacto. */
+static void run_xtc(LADSPA_Handle h, unsigned long n) {
+    fx *f = h;
+    float a = CTL(0, 0), dms = CTL(1, 0.15f);
+    if (f->last_freq == 0.0f) {
+        bq_set(&f->hp_l, 1, 300.0f, 0.707f, f->fs);
+        bq_set(&f->lp_l, 0, 5000.0f, 0.707f, f->fs);
+        f->last_freq = 1.0f;
+    }
+    if (a > 0.9f) a = 0.9f;
+    int d = (int)(dms * 0.001f * f->fs + 0.5f);
+    if (d < 1) d = 1;
+    if (d >= f->dlen) d = f->dlen - 1;
+    for (unsigned long i = 0; i < n; i++) {
+        float l = IN_L[i], r = IN_R[i];
+        float m = (l + r) * 0.5f, sd = (l - r) * 0.5f;
+        float hs = bq_run(&f->hp_l, sd);
+        int rp = f->dpos - d; if (rp < 0) rp += f->dlen;
+        /* para una señal opuesta (L = −R) la resta del cruce se vuelve suma */
+        float ys = hs + a * bq_run(&f->lp_l, f->dl[rp]);
+        f->dl[f->dpos] = ys + DENORMAL;
+        if (++f->dpos >= f->dlen) f->dpos = 0;
+        float s2 = (sd - hs) + ys;   /* lados graves sin tocar + lados procesados */
+        OUT_L[i] = m + s2;
+        OUT_R[i] = m - s2;
+    }
+}
+
+/* ── graves virtuales ──
+ * controles: Amount (0–1), Freq (Hz: hasta dónde llegan las bocinas) */
+static void run_vbass(LADSPA_Handle h, unsigned long n) {
+    fx *f = h;
+    float amount = CTL(0, 0), freq = CTL(1, 150);
+    if (freq < 40) freq = 40;
+    if (freq != f->vb_freq) {
+        bq_set(&f->lp1, 0, freq, 0.707f, f->fs); bq_set(&f->lp2, 0, freq, 0.707f, f->fs);
+        bq_set(&f->hp1, 1, freq, 0.707f, f->fs); bq_set(&f->lp3, 0, freq * 4.0f, 0.707f, f->fs);
+        f->vb_freq = freq;
+    }
+    float a_att = coef(0.005f, f->fs), a_rel = coef(0.12f, f->fs);
+    for (unsigned long i = 0; i < n; i++) {
+        float l = IN_L[i], r = IN_R[i];
+        float lo = bq_run(&f->lp2, bq_run(&f->lp1, (l + r) * 0.5f));
+        float al = fabsf(lo);
+        f->env += (al - f->env) * (al > f->env ? a_att : a_rel) + DENORMAL;
+        /* x·|x| / env: genera armónicos impares (3.º, 5.º…) con el mismo nivel que el grave */
+        float hrm = lo * al / (f->env + 1e-6f);
+        hrm = bq_run(&f->lp3, bq_run(&f->hp1, hrm)) * amount * 1.6f;
+        OUT_L[i] = l + hrm;
+        OUT_R[i] = r + hrm;
+    }
+}
+
+/* ── limitador ──
+ * controles: Gain (dB, antes del limitador), Ceiling (dBFS), Release (s) */
+static void run_limiter(LADSPA_Handle h, unsigned long n) {
+    fx *f = h;
+    float gain = db2lin(CTL(0, 0)), ceil_ = db2lin(CTL(1, -1)), rel = coef(CTL(2, 0.08f), f->fs);
+    int L = f->L;
+    for (unsigned long i = 0; i < n; i++) {
+        float l = IN_L[i] * gain, r = IN_R[i] * gain;
+        float pk = fmaxf(fabsf(l), fabsf(r));
+        float req = pk > ceil_ ? ceil_ / pk : 1.0f;
+        /* envolvente: baja al instante, sube con el tiempo de liberación */
+        float e = f->env_g + (1.0f - f->env_g) * rel;
+        if (req < e) e = req;
+        f->env_g = e;
+        f->e[f->pos] = e;
+        /* mínimo de la ventana de anticipación y promedio móvil: la ganancia baja
+         * suavemente ANTES de que llegue el pico y nunca lo deja pasar */
+        float mn = 1.0f;
+        for (int k = 0; k < L; k++) if (f->e[k] < mn) mn = f->e[k];
+        f->sum += mn - f->m[f->pos];
+        f->m[f->pos] = mn;
+        float g = f->sum / (float)L;
+        int rp = f->pos + 1; if (rp >= L) rp = 0;   /* muestra de hace L−1 */
+        float dl = f->xl[rp], dr = f->xr[rp];
+        f->xl[f->pos] = l; f->xr[f->pos] = r;
+        if (++f->pos >= L) f->pos = 0;
+        float ol = dl * g, or_ = dr * g;
+        /* red de seguridad por redondeos */
+        if (ol > ceil_) ol = ceil_; else if (ol < -ceil_) ol = -ceil_;
+        if (or_ > ceil_) or_ = ceil_; else if (or_ < -ceil_) or_ = -ceil_;
+        OUT_L[i] = ol;
+        OUT_R[i] = or_;
+    }
+    /* el promedio acumulado se recalcula para que no se desvíe con el tiempo */
+    float s = 0; for (int k = 0; k < L; k++) s += f->m[k]; f->sum = s;
+}
+
+/* ── descriptores ── */
+static const char *const names_lev[] = {"In L", "In R", "Out L", "Out R", "Amount", "Target", "Max gain"};
+static const char *const names_xtc[] = {"In L", "In R", "Out L", "Out R", "Amount", "Delay"};
+static const char *const names_vb[] = {"In L", "In R", "Out L", "Out R", "Amount", "Freq"};
+static const char *const names_lim[] = {"In L", "In R", "Out L", "Out R", "Gain", "Ceiling", "Release"};
+static const LADSPA_PortDescriptor pd7[] = {AI, AI, AO, AO, CI, CI, CI};
+static const LADSPA_PortDescriptor pd6[] = {AI, AI, AO, AO, CI, CI};
+static const LADSPA_PortRangeHint h_lev[] = {{0}, {0}, {0}, {0},
+    {H_BOUND | H_DEF_0, 0, 1}, {H_BOUND | H_DEF_MID, -40, 0}, {H_BOUND | H_DEF_MID, 0, 18}};
+static const LADSPA_PortRangeHint h_xtc[] = {{0}, {0}, {0}, {0},
+    {H_BOUND | H_DEF_0, 0, 0.9f}, {H_BOUND | H_DEF_MIN, 0.05f, 1.0f}};
+static const LADSPA_PortRangeHint h_vb[] = {{0}, {0}, {0}, {0},
+    {H_BOUND | H_DEF_0, 0, 1}, {H_BOUND | H_DEF_MID, 40, 300}};
+static const LADSPA_PortRangeHint h_lim[] = {{0}, {0}, {0}, {0},
+    {H_BOUND | H_DEF_0, 0, 12}, {H_BOUND | H_DEF_0, -12, 0}, {H_BOUND | H_DEF_MIN, 0.01f, 1}};
+
+#define DESC(id, label, name, n, pd, pn, ph, fn) \
+    {id, label, 0, name, "Asuslin", "MIT", n, pd, pn, ph, NULL, \
+     instantiate, connect_port, NULL, fn, NULL, NULL, NULL, cleanup}
+
+static const LADSPA_Descriptor descs[] = {
+    DESC(0x41534c01, "asuslin_leveler", "Asuslin nivelador", 7, pd7, names_lev, h_lev, run_leveler),
+    DESC(0x41534c02, "asuslin_xtc", "Asuslin virtualizador", 6, pd6, names_xtc, h_xtc, run_xtc),
+    DESC(0x41534c03, "asuslin_vbass", "Asuslin graves virtuales", 6, pd6, names_vb, h_vb, run_vbass),
+    DESC(0x41534c04, "asuslin_limiter", "Asuslin limitador", 7, pd7, names_lim, h_lim, run_limiter),
+};
+
+__attribute__((visibility("default")))
+const LADSPA_Descriptor *ladspa_descriptor(unsigned long i) {
+    return i < sizeof(descs) / sizeof(descs[0]) ? &descs[i] : NULL;
+}

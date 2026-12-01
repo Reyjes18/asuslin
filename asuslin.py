@@ -23,6 +23,7 @@ try:
     import asuslin_color as AC  # noqa: E402
 except ImportError:
     AC = None
+import asuslin_audio as AU  # noqa: E402
 
 APP_ID = "io.github.Reyjes18.Asuslin"
 VERSION = "0.1.0"
@@ -1504,6 +1505,358 @@ class DispositivosPage(Page):
             self.usb_group.add(r)
 
 
+class SonidoPage(Page):
+    title, icon = "Sonido", "audio-speakers-symbolic"
+    EE_AUTOSTART = os.path.join(GLib.get_user_config_dir(), "autostart", "easyeffects-service.desktop")
+
+    def __init__(self, win):
+        super().__init__(win)
+        self.spk = AU.detect_speakers()
+        self.cfg = AU.load_settings()
+        self._live_src = 0
+        self._quiet = False
+        ok, why = AU.available()
+
+        # ── Detección de bocinas ──
+        s = self.spk
+        g = Adw.PreferencesGroup(title="Tus bocinas")
+        row = Adw.ActionRow(title=f"Bocinas {s['brand']}" if s["brand"] else "Bocinas integradas",
+                            subtitle=s["model"])
+        row.add_prefix(Gtk.Image.new_from_icon_name("audio-speakers-symbolic"))
+        if s["brand"]:
+            row.add_suffix(pill(f"Certificadas {s['brand']}" if "Harman" in s["brand"] else s["brand"], "ok"))
+        g.add(row)
+        amps = ", ".join(f"{n} × {name}" for name, n in s["amps"])
+        g.add(info_row("Bocinas", (f"{s['speakers']} (estéreo)" if s["speakers"] == 2 else f"{s['speakers']}")
+                       + (f" · amplificadores: {amps}" if amps else " · sin amplificador inteligente detectado"),
+                       "audio-card-symbolic"))
+        if s["codec"]:
+            g.add(info_row("Chip de audio", s["codec"], "media-flash-symbolic"))
+        prof = AU.SPEAKER_PROFILES[s["profile"]]
+        g.set_description("La marca se deduce del modelo de la laptop: el hardware de audio no la reporta.")
+        self.add(g)
+
+        # ── Encendido ──
+        g = Adw.PreferencesGroup(
+            title="Sonido espacial",
+            description="Sonido envolvente, graves y voces más claras para las bocinas. Funciona solo con "
+                        "Asuslin y PipeWire, sin EasyEffects. Audífonos, Bluetooth y HDMI no se modifican.")
+        self.sw = Adw.SwitchRow(title="Activar sonido espacial")
+        self.sw.add_prefix(Gtk.Image.new_from_icon_name(icon("audio-speakers-symbolic")))
+        self.state_pill = pill("…", "off")
+        self.sw.add_suffix(self.state_pill)
+        self.sw.set_active(self.cfg["enabled"])
+        self.sw.connect("notify::active", self._toggle)
+        g.add(self.sw)
+        self.corr = Adw.SwitchRow(title=f"Corrección para bocinas {prof['name']}", subtitle=prof["about"])
+        self.corr.add_prefix(Gtk.Image.new_from_icon_name(icon("object-select-symbolic", "emblem-ok-symbolic")))
+        self.corr.set_active(self.cfg.get("correction", True))
+        self.corr.connect("notify::active", self._on_corr)
+        g.add(self.corr)
+        self.boost = None
+        if AU.has_dsp():
+            row = Adw.ActionRow(title="Volumen extra",
+                                subtitle="Más fuerte sin distorsión: un limitador evita que el sonido sature")
+            row.add_prefix(Gtk.Image.new_from_icon_name("audio-volume-high-symbolic"))
+            self.boost = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 5)
+            self.boost.set_draw_value(False)
+            self.boost.set_size_request(200, -1)
+            self.boost.set_valign(Gtk.Align.CENTER)
+            self.boost_lbl = Gtk.Label(width_chars=7, xalign=1)
+            self.boost_lbl.add_css_class("dim-label")
+            self.boost_lbl.add_css_class("numeric")
+            row.add_suffix(self.boost_lbl)
+            row.add_suffix(self.boost)
+            self.boost.connect("value-changed", self._on_boost)
+            g.add(row)
+        self.ee_row = Adw.ActionRow(
+            title="EasyEffects está abierto",
+            subtitle="Procesaría el sonido otra vez encima de Asuslin. Ciérralo para usar el sonido espacial.")
+        self.ee_row.add_prefix(Gtk.Image.new_from_icon_name("dialog-warning-symbolic"))
+        btn = Gtk.Button(label="Cerrar EasyEffects", valign=Gtk.Align.CENTER)
+        btn.add_css_class("destructive-action")
+        btn.connect("clicked", self._close_ee)
+        self.ee_row.add_suffix(btn)
+        self.ee_row.set_visible(False)
+        g.add(self.ee_row)
+        if not ok:
+            g.set_description(f"No disponible: {why}.")
+            g.set_sensitive(False)
+        self.add(g)
+
+        # ── Modo ──
+        self.modes_group = Adw.PreferencesGroup(title="Modo")
+        self.auto = Adw.SwitchRow(title="Automático",
+                                  subtitle="Elige el modo según lo que se está reproduciendo")
+        self.auto.add_prefix(Gtk.Image.new_from_icon_name(icon("starred-symbolic", "emblem-system-symbolic")))
+        self.auto.connect("notify::active", self._on_auto)
+        self.modes_group.add(self.auto)
+        self.view_mode = self.cfg["mode"]
+        self.mode_checks = radio_rows(self.modes_group, [(k, m["name"], m["sub"], icon(m["icon"], "audio-x-generic-symbolic"))
+                                                         for k, m in AU.MODES.items()], self._on_mode)
+        self.add(self.modes_group)
+
+        # ── Ajustes del modo ──
+        self.adj_group = Adw.PreferencesGroup(title="Ajustes")
+        reset = Gtk.Button(icon_name="edit-undo-symbolic", tooltip_text="Restablecer este modo", valign=Gtk.Align.CENTER)
+        reset.add_css_class("flat")
+        reset.connect("clicked", self._reset_mode)
+        self.adj_group.set_header_suffix(reset)
+        self.scales = {}
+        for key, title, ic in (("spatial", "Espacialidad", "object-flip-horizontal-symbolic"),
+                               ("bass", "Graves", "audio-volume-high-symbolic"),
+                               ("voice", "Claridad de voz", "user-available-symbolic")):
+            row = Adw.ActionRow(title=title)
+            row.add_prefix(Gtk.Image.new_from_icon_name(icon(ic, "audio-x-generic-symbolic")))
+            sc = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 5)
+            sc.set_draw_value(False)
+            sc.set_size_request(200, -1)
+            sc.set_valign(Gtk.Align.CENTER)
+            lbl = Gtk.Label(width_chars=5, xalign=1)
+            lbl.add_css_class("dim-label")
+            lbl.add_css_class("numeric")
+            row.add_suffix(lbl)
+            row.add_suffix(sc)
+            sc.connect("value-changed", self._on_scale, key, lbl)
+            self.adj_group.add(row)
+            self.scales[key] = (sc, lbl)
+
+        self.lev = None
+        if AU.has_dsp():
+            self.lev = Adw.SwitchRow(title="Nivelador de volumen",
+                                     subtitle="Sube las partes bajas y baja las fuertes (diálogos y explosiones)")
+            self.lev.add_prefix(Gtk.Image.new_from_icon_name(icon("view-continuous-symbolic",
+                                                                  "audio-volume-medium-symbolic")))
+            self.lev.connect("notify::active", self._on_lev)
+            self.adj_group.add(self.lev)
+
+        self.tone_keys = list(AU.TONES)
+        self.tone_row = Adw.ComboRow(title="Ecualizador",
+                                     model=Gtk.StringList.new([AU.TONES[k][0] for k in self.tone_keys]))
+        self.tone_row.add_prefix(Gtk.Image.new_from_icon_name(icon("multimedia-equalizer-symbolic",
+                                                                   "org.gnome.Settings-sound-symbolic",
+                                                                   "audio-x-generic-symbolic")))
+        self.tone_row.connect("notify::selected", self._on_tone)
+        self.adj_group.add(self.tone_row)
+
+        # Ecualizador de 10 bandas (solo en «Personalizado»)
+        self.eq_row = Adw.PreferencesRow(activatable=False)
+        box = Gtk.Box(spacing=4, homogeneous=True, margin_top=12, margin_bottom=8, margin_start=8, margin_end=8)
+        self.eq_scales = []
+        for i, f in enumerate(AU.EQ_FREQS):
+            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            val = Gtk.Label()
+            val.add_css_class("caption")
+            val.add_css_class("dim-label")
+            val.add_css_class("numeric")
+            sc = Gtk.Scale.new_with_range(Gtk.Orientation.VERTICAL, -12, 12, 0.5)
+            sc.set_inverted(True)
+            sc.set_has_origin(False)  # sin relleno: el 0 dB queda al centro
+            sc.set_draw_value(False)
+            sc.set_size_request(-1, 150)
+            sc.add_mark(0, Gtk.PositionType.RIGHT, None)
+            sc.connect("value-changed", self._on_eq, i, val)
+            name = Gtk.Label(label=f"{f // 1000}k" if f >= 1000 else str(f))
+            name.add_css_class("caption")
+            col.append(val)
+            col.append(sc)
+            col.append(name)
+            box.append(col)
+            self.eq_scales.append((sc, val))
+        self.eq_row.set_child(box)
+        self.adj_group.add(self.eq_row)
+        self.add(self.adj_group)
+
+        self._sync_ui()
+        # Si estaba activado pero el servicio no corre (p. ej. se actualizó Asuslin), lo arranca.
+        if ok and self.cfg["enabled"] and not AU.is_running():
+            self._start()
+
+    # ── estado ──
+    def _mode(self):
+        """Ajustes del modo que se está viendo (en automático, el que eligió la detección)."""
+        return self.cfg["modes"][self.view_mode]
+
+    def _sync_ui(self):
+        self._quiet = True
+        if not self.cfg.get("auto"):
+            self.view_mode = self.cfg["mode"]
+        m = self._mode()
+        self.auto.set_active(bool(self.cfg.get("auto")))
+        set_radio(self.mode_checks, self.view_mode)
+        self.adj_group.set_title(f"Ajustes de {AU.MODES[self.view_mode]['name']}")
+        if self.lev:
+            self.lev.set_active(bool(m.get("leveler")))
+        if self.boost:
+            b = self.cfg.get("boost", 50)
+            self.boost.set_value(b)
+            self.boost_lbl.set_label(f"+{8 * b / 100:.1f} dB")
+        for key, (sc, lbl) in self.scales.items():
+            sc.set_value(m[key])
+            lbl.set_label(f"{m[key]:.0f} %")
+        self.tone_row.set_selected(self.tone_keys.index(m["tone"]) if m["tone"] in self.tone_keys else 0)
+        self.eq_row.set_visible(m["tone"] == "custom")
+        for (sc, val), g in zip(self.eq_scales, m["eq"]):
+            sc.set_value(g)
+            val.set_label(f"{g:+g}" if g else "0")
+        on = self.cfg["enabled"]
+        self.modes_group.set_sensitive(on)
+        self.adj_group.set_sensitive(on)
+        self.corr.set_sensitive(on)
+        self._quiet = False
+
+    def _changed(self, restart=False):
+        """Guarda y aplica en vivo (con una pequeña espera para no saturar mientras se arrastra)."""
+        AU.save_settings(self.cfg)
+        if not self.cfg["enabled"]:
+            return
+        if self._live_src:
+            GLib.source_remove(self._live_src)
+
+        def apply():
+            self._live_src = 0
+            # La configuración en disco también se actualiza, para que al reiniciar quede igual.
+            AU.write_files(self.cfg, self.spk["profile"], self.spk["sink"])
+            if not AU.set_live(self.cfg, self.spk["profile"], mode=self.view_mode):
+                self._start()
+            return False
+        self._live_src = GLib.timeout_add(120, apply)
+
+    def _start(self):
+        self.spk["sink"] = AU._speaker_sink() or self.spk["sink"]
+        ok, err = AU.start(self.cfg, self.spk["profile"], self.spk["sink"])
+        if not ok:
+            self.toast(f"No se pudo iniciar el sonido espacial: {err[:60]}")
+        return ok
+
+    # ── eventos ──
+    def _toggle(self, row, _):
+        if self._quiet:
+            return
+        self.cfg["enabled"] = row.get_active()
+        AU.save_settings(self.cfg)
+        if self.cfg["enabled"]:
+            if AU.easyeffects_running():
+                self.toast("Cierra EasyEffects para que no procese el sonido dos veces")
+            if self._start():
+                self.toast("Sonido espacial activado")
+        else:
+            AU.stop()
+            self.toast("Sonido espacial desactivado")
+        self._sync_ui()
+        self.refresh()
+
+    def _on_corr(self, row, _):
+        if not self._quiet:
+            self.cfg["correction"] = row.get_active()
+            self._changed()
+
+    def _on_mode(self, key):
+        if self._quiet:
+            return
+        # Elegir un modo a mano apaga el automático.
+        self.cfg["auto"] = False
+        self.cfg["mode"] = key
+        self._sync_ui()
+        self._changed()
+
+    def _on_auto(self, row, _):
+        if self._quiet:
+            return
+        self.cfg["auto"] = row.get_active()
+        if not self.cfg["auto"]:
+            self.cfg["mode"] = self.view_mode  # se queda en el modo que estaba sonando
+        self._sync_ui()
+        self._changed()
+        self.refresh()
+
+    def _on_lev(self, row, _):
+        if not self._quiet:
+            self._mode()["leveler"] = row.get_active()
+            self._changed()
+
+    def _on_boost(self, sc):
+        v = int(round(sc.get_value()))
+        self.boost_lbl.set_label(f"+{8 * v / 100:.1f} dB")
+        if not self._quiet and self.cfg.get("boost") != v:
+            self.cfg["boost"] = v
+            self._changed()
+
+    def _on_scale(self, sc, key, lbl):
+        v = int(round(sc.get_value()))
+        lbl.set_label(f"{v} %")
+        if not self._quiet and self._mode()[key] != v:
+            self._mode()[key] = v
+            self._changed()
+
+    def _on_tone(self, row, _):
+        if self._quiet:
+            return
+        self._mode()["tone"] = self.tone_keys[row.get_selected()]
+        self.eq_row.set_visible(self._mode()["tone"] == "custom")
+        self._changed()
+
+    def _on_eq(self, sc, i, val):
+        v = round(sc.get_value() * 2) / 2
+        val.set_label(f"{v:+g}" if v else "0")
+        if not self._quiet and self._mode()["eq"][i] != v:
+            self._mode()["eq"][i] = v
+            self._changed()
+
+    def _reset_mode(self, *_):
+        self.cfg["modes"][self.view_mode] = AU.default_mode(self.view_mode)
+        self._sync_ui()
+        self._changed()
+        self.toast(f"Modo {AU.MODES[self.view_mode]['name']} restablecido")
+
+    def _close_ee(self, *_):
+        run(["flatpak", "kill", "com.github.wwmm.easyeffects"])
+        run(["pkill", "-x", "easyeffects"])
+        # Quita su inicio automático para que no vuelva a abrirse al iniciar sesión.
+        if os.path.exists(self.EE_AUTOSTART):
+            try:
+                with open(self.EE_AUTOSTART) as f:
+                    text = f.read()
+                if "X-GNOME-Autostart-enabled=false" not in text:
+                    with open(self.EE_AUTOSTART, "a") as f:
+                        f.write("\nX-GNOME-Autostart-enabled=false\nHidden=true\n")
+            except OSError:
+                pass
+        self.toast("EasyEffects cerrado y quitado del inicio automático")
+        GLib.timeout_add(800, lambda: (self.refresh(), False)[1])
+
+    def refresh(self):
+        self.ee_row.set_visible(AU.easyeffects_running())
+        if not self.cfg["enabled"]:
+            set_pill(self.state_pill, "Apagado", "off")
+            self.sw.set_subtitle("")
+            return
+        if not AU.is_running():
+            set_pill(self.state_pill, "Detenido", "bad")
+            self.sw.set_subtitle("El servicio no está corriendo: apágalo y vuelve a encenderlo")
+            return
+        default = run(["pactl", "get-default-sink"])
+        if self.spk["sink"] and default and default != self.spk["sink"] and default != AU.NODE_NAME:
+            set_pill(self.state_pill, "En espera", "warn")
+            self.sw.set_subtitle("Ahora suena otra salida (audífonos, Bluetooth o HDMI): se aplica solo a las bocinas")
+        else:
+            set_pill(self.state_pill, "Activo", "ok")
+            self.sw.set_subtitle(f"Modo {AU.MODES[self.view_mode]['name']}"
+                                 + (" (automático)" if self.cfg.get("auto") else ""))
+        if self.cfg.get("auto"):
+            st = AU.read_status()
+            mode = st.get("mode")
+            if mode in AU.MODES and mode != self.view_mode:
+                self.view_mode = mode
+                self._sync_ui()
+            if st.get("playing"):
+                self.auto.set_subtitle(f"Ahora: {AU.MODES[self.view_mode]['name']} · {st.get('why', '')}")
+            else:
+                self.auto.set_subtitle("Elige el modo según lo que se está reproduciendo · nada suena ahora")
+        else:
+            self.auto.set_subtitle("Elige el modo según lo que se está reproduciendo")
+
+
 # ───────────────────────── ventana ─────────────────────────
 
 class Window(Adw.ApplicationWindow):
@@ -1561,7 +1914,7 @@ class Window(Adw.ApplicationWindow):
         self.split.set_content(self.content_page)
 
         self.pages = []
-        for cls in (SistemaPage, BateriaPage, EnergiaPage, PantallaPage, DispositivosPage):
+        for cls in (SistemaPage, BateriaPage, EnergiaPage, PantallaPage, SonidoPage, DispositivosPage):
             try:
                 page = cls(self)
             except Exception as e:  # una sección rota no debe impedir abrir la app

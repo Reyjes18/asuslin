@@ -1,0 +1,737 @@
+# SPDX-License-Identifier: MIT
+"""Motor de sonido espacial de Asuslin.
+
+No usa EasyEffects ni plugins externos: arma una cadena de filtros con los
+bloques que ya trae PipeWire (biquads, mezcladores y retardos) y la corre en
+su propio proceso `pipewire -c …` como servicio de usuario de systemd
+(asuslin-sound.service).
+
+La cadena se registra en WirePlumber como «filtro inteligente» (filter.smart)
+pegado a las bocinas internas: el sonido que va a las bocinas pasa por él y el
+de audífonos, Bluetooth o HDMI no se toca.
+
+Cadena por canal (estéreo):
+
+  entrada ─► Medio/Lado ─┬─ Medio ─► claridad de voz ─────┐
+                         └─ Lado ──► ensanchar + ambiente ──┤
+                                                            ▼
+           salida ◄─ ganancia ◄─ ecualizador 10 bandas ◄─ graves ◄─ protección ◄─ L/R
+
+Todos los valores se pueden cambiar en vivo (pw-cli set-param) sin cortar el audio.
+"""
+
+import glob
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+
+CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "asuslin")
+SETTINGS_FILE = os.path.join(CONFIG_DIR, "sound.json")
+PW_CONF = os.path.join(CONFIG_DIR, "sound-pipewire.conf")
+UNIT_NAME = "asuslin-sound.service"
+UNIT_FILE = os.path.join(os.path.dirname(CONFIG_DIR), "systemd", "user", UNIT_NAME)
+NODE_NAME = "asuslin_sound"
+STATUS_FILE = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or CONFIG_DIR, "asuslin-sound.json")
+AUTO_UNIT = "asuslin-sound-auto.service"
+AUTO_UNIT_FILE = os.path.join(os.path.dirname(UNIT_FILE), AUTO_UNIT)
+HERE = os.path.dirname(os.path.realpath(__file__))
+# Plugin propio (asuslin_dsp.c) con nivelador, virtualizador, graves virtuales y limitador.
+# Si no está compilado, la cadena funciona igual con solo los bloques de PipeWire.
+DSP_SO = os.path.join(HERE, "asuslin_dsp.so")
+NODE_DESC = "Asuslin · Sonido espacial"
+
+EQ_FREQS = (31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000)
+EQ_Q = 1.41
+BASS_FREQ = 150.0
+VOICE_FREQ, VOICE_Q = 2800.0, 0.9
+SIDE_HP = 200.0          # el lado (S) solo se ensancha arriba de esto: los graves quedan al centro
+AMB_DELAYS = (0.011, 0.017)  # retardos distintos L/R: el ambiente se siente alrededor y no como eco
+
+# ───────────────────────── detección de bocinas ─────────────────────────
+
+
+def _rd(path, default=""):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+# Amplificadores inteligentes (uno por bocina) que expone el kernel
+AMPS = (
+    ("cs35l41", "Cirrus Logic CS35L41"),
+    ("cs35l56", "Cirrus Logic CS35L56"),
+    ("tas2781", "Texas Instruments TAS2781"),
+    ("tas2563", "Texas Instruments TAS2563"),
+)
+
+# Certificación de audio que ASUS anuncia por línea de producto. El hardware no
+# reporta la marca, así que se deduce del modelo (DMI).
+BRANDS = (
+    (r"zenbook|proart|zenbook duo|expertbook b9", "Harman Kardon", "harman-kardon"),
+    (r"vivobook (pro|s)\b|vivobook s\d|vivobook pro", "Harman Kardon", "harman-kardon"),
+    (r"rog|tuf|strix|zephyrus|flow", "ROG (Dolby Atmos en Windows)", "gaming"),
+    (r"vivobook|expertbook|asus laptop", "ASUS SonicMaster", "generic"),
+)
+
+# Curvas de corrección por tipo de bocina (dB por banda de EQ_FREQS) y filtro de
+# protección. No es la afinación de fábrica (esa vive en el driver de Windows):
+# compensa lo típico de cada tipo de bocina de laptop.
+SPEAKER_PROFILES = {
+    "harman-kardon": {
+        "name": "Harman Kardon",
+        "hp": 110.0,
+        "eq": [0, 0, 1.5, 2.0, 0.5, -0.5, -1.5, -0.5, 1.5, 2.0],
+        "about": "Bocinas pequeñas afinadas por Harman Kardon: se refuerza el cuerpo (125–250 Hz) "
+                 "y el brillo, y se suaviza la zona 2 kHz que en bocinas de laptop suena «a lata».",
+    },
+    "gaming": {
+        "name": "Laptop gamer",
+        "hp": 100.0,
+        "eq": [0, 0, 1.0, 1.0, 0, 0, -1.0, 0.5, 1.0, 1.0],
+        "about": "Bocinas más grandes: corrección ligera.",
+    },
+    "generic": {
+        "name": "Bocinas de laptop",
+        "hp": 130.0,
+        "eq": [0, 0, 1.0, 2.0, 0.5, -0.5, -1.5, 0, 1.0, 1.5],
+        "about": "Corrección general para bocinas pequeñas de laptop.",
+    },
+}
+
+
+def _speaker_sink():
+    """Nombre del sink de las bocinas internas en PipeWire, o None."""
+    try:
+        out = subprocess.run(["pactl", "--format=json", "list", "sinks"], capture_output=True,
+                             text=True, timeout=3).stdout
+        sinks = json.loads(out or "[]")
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    best = None
+    for s in sinks:
+        p = s.get("properties", {})
+        if p.get("device.api") != "alsa" or p.get("node.name") == NODE_NAME:
+            continue
+        text = " ".join([s.get("name", ""), s.get("active_port") or "", p.get("device.profile.name", ""),
+                         " ".join(x.get("name", "") for x in s.get("ports", []))]).lower()
+        if "hdmi" in text or "displayport" in text:
+            continue
+        if "speaker" in text:
+            return s["name"]
+        best = best or s["name"]
+    return best
+
+
+def detect_speakers():
+    dmi = "/sys/class/dmi/id"
+    vendor = _rd(f"{dmi}/sys_vendor")
+    product = _rd(f"{dmi}/product_name")
+    family = _rd(f"{dmi}/product_family")
+
+    codec = None
+    for f in sorted(glob.glob("/proc/asound/card*/codec#*")):
+        m = re.search(r"^Codec: (.+)$", _rd(f), re.M)
+        if m and "HDMI" not in m.group(1):
+            codec = m.group(1)
+            break
+
+    amps = []
+    seen = set()
+    for key, name in AMPS:
+        devs = {os.path.basename(d) for d in glob.glob(f"/sys/bus/i2c/devices/*{key}*")
+                + glob.glob(f"/sys/bus/spi/devices/*{key}*")}
+        devs = {d for d in devs if d not in seen}
+        seen |= devs
+        # Algunas variantes exponen el mismo chip como «-hda.0», «-hda.1»… uno por bocina.
+        n = len([d for d in devs if re.search(r"\.\d+$", d)]) or len(devs)
+        if n:
+            amps.append((name, n))
+    n_amp = sum(n for _, n in amps)
+
+    brand, profile = None, "generic"
+    if "ASUS" in vendor.upper():
+        text = f"{family} {product}".lower()
+        for pattern, b, prof in BRANDS:
+            if re.search(pattern, text):
+                brand, profile = b, prof
+                break
+
+    return {
+        "model": product.replace("_", " / ") or "Desconocido",
+        "family": family,
+        "codec": codec,
+        "amps": amps,
+        "speakers": n_amp if n_amp >= 2 else 2,
+        "speakers_exact": n_amp >= 2,
+        "brand": brand,
+        "profile": profile,
+        "sink": _speaker_sink(),
+    }
+
+
+# ───────────────────────── modos y ajustes ─────────────────────────
+
+TONES = {
+    "balanced": ("Equilibrado", [0] * 10),
+    "warm": ("Cálido", [0, 0, 1.5, 1.5, 0.5, 0, -0.5, -1.0, -1.0, -1.5]),
+    "detailed": ("Detallado", [0, 0, -0.5, -0.5, 0, 0, 0.5, 1.5, 2.0, 2.0]),
+    "custom": ("Personalizado", None),
+}
+
+# spatial / bass / voice van de 0 a 100
+MODES = {
+    "music": {"name": "Música", "icon": "audio-x-generic-symbolic",
+              "sub": "Escenario amplio y graves con cuerpo",
+              "spatial": 45, "bass": 55, "voice": 10, "leveler": False, "tone": "balanced"},
+    "movies": {"name": "Películas", "icon": "video-x-generic-symbolic",
+               "sub": "Sonido envolvente, diálogos claros y volumen parejo",
+               "spatial": 75, "bass": 60, "voice": 45, "leveler": True, "tone": "balanced"},
+    "games": {"name": "Juegos", "icon": "input-gaming-symbolic",
+              "sub": "Ubicación precisa: pasos y detalles más notorios",
+              "spatial": 80, "bass": 45, "voice": 20, "leveler": False, "tone": "detailed"},
+    "voice": {"name": "Voz", "icon": "user-available-symbolic",
+              "sub": "Llamadas, clases y pódcast",
+              "spatial": 0, "bass": 15, "voice": 70, "leveler": True, "tone": "balanced"},
+}
+MODE_KEYS = ("spatial", "bass", "voice", "leveler", "tone", "eq")
+
+
+def default_mode(key):
+    m = {k: MODES[key][k] for k in ("spatial", "bass", "voice", "leveler", "tone")}
+    m["eq"] = [0.0] * 10
+    return m
+
+
+def load_settings():
+    # auto: elige el modo según lo que suena · boost: volumen extra (0–100) con el limitador
+    s = {"enabled": False, "mode": "music", "auto": True, "boost": 50, "correction": True, "modes": {}}
+    try:
+        with open(SETTINGS_FILE) as f:
+            s.update(json.load(f))
+    except (OSError, ValueError):
+        pass
+    for k in MODES:
+        m = default_mode(k)
+        m.update({x: v for x, v in s["modes"].get(k, {}).items() if x in MODE_KEYS})
+        s["modes"][k] = m
+    if s["mode"] not in MODES:
+        s["mode"] = "music"
+    return s
+
+
+def save_settings(s):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    tmp = SETTINGS_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(s, f, indent=1)
+    os.replace(tmp, SETTINGS_FILE)
+
+
+# ───────────────────────── cálculo de parámetros ─────────────────────────
+
+def _biquad(kind, f0, q, gain_db, fs=48000.0):
+    """Coeficientes RBJ normalizados (b0,b1,b2,a1,a2)."""
+    a = 10 ** (gain_db / 40)
+    w = 2 * math.pi * f0 / fs
+    cw, sw = math.cos(w), math.sin(w)
+    alpha = sw / (2 * q)
+    if kind == "peaking":
+        b = (1 + alpha * a, -2 * cw, 1 - alpha * a)
+        den = (1 + alpha / a, -2 * cw, 1 - alpha / a)
+    elif kind == "lowshelf":
+        s = 2 * math.sqrt(a) * alpha
+        b = (a * ((a + 1) - (a - 1) * cw + s), 2 * a * ((a - 1) - (a + 1) * cw), a * ((a + 1) - (a - 1) * cw - s))
+        den = ((a + 1) + (a - 1) * cw + s, -2 * ((a - 1) + (a + 1) * cw), (a + 1) + (a - 1) * cw - s)
+    else:  # highpass
+        b = ((1 + cw) / 2, -(1 + cw), (1 + cw) / 2)
+        den = (1 + alpha, -2 * cw, 1 - alpha)
+    return [x / den[0] for x in b] + [den[1] / den[0], den[2] / den[0]]
+
+
+def _mag_db(coefs, f, fs=48000.0):
+    w = 2 * math.pi * f / fs
+    z1 = complex(math.cos(-w), math.sin(-w))
+    z2 = z1 * z1
+    b0, b1, b2, a1, a2 = coefs
+    return 20 * math.log10(abs((b0 + b1 * z1 + b2 * z2) / (1 + a1 * z1 + a2 * z2)) + 1e-12)
+
+
+def has_dsp():
+    return os.path.exists(DSP_SO)
+
+
+def compute(settings, speaker_profile="generic", mode=None):
+    """Traduce los ajustes del usuario a valores de los nodos de la cadena."""
+    m = settings["modes"][mode or settings["mode"]]
+    prof = SPEAKER_PROFILES.get(speaker_profile, SPEAKER_PROFILES["generic"])
+    corr = prof["eq"] if settings.get("correction", True) else [0] * 10
+    tone = TONES.get(m["tone"], TONES["balanced"])[1] or m["eq"]
+    eq = [round(c + t, 2) for c, t in zip(corr, tone)]
+    dsp = has_dsp()
+
+    s = m["spatial"] / 100
+    b = m["bass"] / 100
+    # Con el virtualizador (xtc) el ensanche M/S se modera: los dos juntos sonarían exagerados.
+    width = 1.0 + (0.4 if dsp else 1.1) * s
+    amb = 0.22 * s
+    xtc = 0.5 * s
+    bass = (5.0 if dsp else 8.0) * b   # dB de realce real; el resto lo ponen los graves virtuales
+    voice = 7.0 * m["voice"] / 100
+    hp = prof["hp"] if settings.get("correction", True) else 60.0
+
+    if dsp:
+        # El limitador evita la saturación, así que no hace falta bajar la ganancia antes.
+        pre = 0.0
+    else:
+        filters = [_biquad("lowshelf", BASS_FREQ, 0.707, bass), _biquad("highpass", hp, 0.707, 0)]
+        filters += [_biquad("peaking", f, EQ_Q, g) for f, g in zip(EQ_FREQS, eq) if g]
+        peak = 0.0
+        for i in range(121):
+            f = 20 * 1000 ** (i / 120)
+            resp = sum(_mag_db(c, f) for c in filters)
+            if 1500 < f < 5000:
+                resp += voice * 0.5  # la voz solo actúa sobre el centro
+            peak = max(peak, resp)
+        # Contenido muy abierto (todo en un canal) crece (1 + w)/2 al ensancharlo. Es raro,
+        # así que solo se reserva la mitad de ese margen.
+        peak += 0.5 * 20 * math.log10((1 + width + amb) / 2)
+        pre = -min(6.0, max(0.0, peak))
+
+    return {
+        "width": width - 1.0, "amb": amb, "bass": bass, "voice": voice, "hp": hp, "eq": eq,
+        "pre_db": pre, "pre": 10 ** (pre / 20), "dsp": dsp,
+        "xtc": xtc, "vbass": b, "vbass_freq": max(80.0, hp * 1.25),
+        "leveler": 1.0 if m.get("leveler") else 0.0,
+        "boost": 8.0 * settings.get("boost", 50) / 100,
+    }
+
+
+def control_params(p):
+    """Lista nombre/valor para pw-cli set-param (y para el estado inicial de la cadena)."""
+    out = [("mix_l:Gain 3", p["width"]), ("mix_r:Gain 3", -p["width"]),
+           ("mix_l:Gain 4", p["amb"]), ("mix_r:Gain 4", -p["amb"]),
+           ("voice:Gain", p["voice"])]
+    for ch in "lr":
+        out += [(f"hp_{ch}:Freq", p["hp"]), (f"bass_{ch}:Gain", p["bass"]), (f"out_{ch}:Gain 1", p["pre"])]
+        out += [(f"eq{i}_{ch}:Gain", g) for i, g in enumerate(p["eq"])]
+    if p["dsp"]:
+        out += [("lev:Amount", p["leveler"]), ("xtc:Amount", p["xtc"]),
+                ("vb:Amount", p["vbass"]), ("vb:Freq", p["vbass_freq"]), ("lim:Gain", p["boost"])]
+    return out
+
+
+# ───────────────────────── configuración de PipeWire ─────────────────────────
+
+def _node(kind, name, label, control=None, config=None, plugin=None):
+    s = f'{{ type = {kind} name = {name} label = {label}'
+    if plugin:
+        s += f' plugin = "{plugin}"'
+    if config:
+        s += " config = { " + " ".join(f'"{k}" = {v}' for k, v in config.items()) + " }"
+    if control:
+        s += " control = { " + " ".join(f'"{k}" = {v:.4f}' for k, v in control.items()) + " }"
+    return s + " }"
+
+
+def build_conf(p, target_sink, node_name=NODE_NAME):
+    ctl = {}
+    for k, v in control_params(p):
+        node, port = k.split(":", 1)
+        ctl.setdefault(node, {})[port] = v
+
+    nodes, links = [], []
+    L = links.append
+
+    nodes += [
+        _node("builtin", "in_l", "copy"), _node("builtin", "in_r", "copy"),
+        # Medio y lado
+        _node("builtin", "mid", "mixer", {"Gain 1": 0.5, "Gain 2": 0.5}),
+        _node("builtin", "side", "mixer", {"Gain 1": 0.5, "Gain 2": -0.5}),
+        _node("builtin", "voice", "bq_peaking", {"Freq": VOICE_FREQ, "Q": VOICE_Q, **ctl["voice"]}),
+        _node("builtin", "side_hp", "bq_highpass", {"Freq": SIDE_HP, "Q": 0.707}),
+        _node("builtin", "amb_d_l", "delay", {"Delay (s)": AMB_DELAYS[0]}, {"max-delay": 0.05}),
+        _node("builtin", "amb_d_r", "delay", {"Delay (s)": AMB_DELAYS[1]}, {"max-delay": 0.05}),
+        _node("builtin", "amb_lp_l", "bq_lowpass", {"Freq": 6000.0, "Q": 0.707}),
+        _node("builtin", "amb_lp_r", "bq_lowpass", {"Freq": 6000.0, "Q": 0.707}),
+        _node("builtin", "mix_l", "mixer", {"Gain 1": 1.0, "Gain 2": 1.0, **ctl["mix_l"]}),
+        _node("builtin", "mix_r", "mixer", {"Gain 1": 1.0, "Gain 2": -1.0, **ctl["mix_r"]}),
+    ]
+    for ch in "lr":
+        L((f"in_{ch}:Out", f"mid:In {1 if ch == 'l' else 2}"))
+        L((f"in_{ch}:Out", f"side:In {1 if ch == 'l' else 2}"))
+    L(("mid:Out", "voice:In"))
+    L(("side:Out", "side_hp:In"))
+    for ch in "lr":
+        L(("voice:Out", f"mix_{ch}:In 1"))
+        L(("side:Out", f"mix_{ch}:In 2"))
+        L(("side_hp:Out", f"mix_{ch}:In 3"))
+        L(("side_hp:Out", f"amb_d_{ch}:In"))
+        L((f"amb_d_{ch}:Out", f"amb_lp_{ch}:In"))
+        L((f"amb_lp_{ch}:Out", f"mix_{ch}:In 4"))
+
+        chain = [_node("builtin", f"hp_{ch}", "bq_highpass", {"Q": 0.707, **ctl[f"hp_{ch}"]}),
+                 _node("builtin", f"bass_{ch}", "bq_lowshelf", {"Freq": BASS_FREQ, "Q": 0.707, **ctl[f"bass_{ch}"]})]
+        names = [f"hp_{ch}", f"bass_{ch}"]
+        for i, f in enumerate(EQ_FREQS):
+            chain.append(_node("builtin", f"eq{i}_{ch}", "bq_peaking",
+                               {"Freq": float(f), "Q": EQ_Q, **ctl[f"eq{i}_{ch}"]}))
+            names.append(f"eq{i}_{ch}")
+        chain.append(_node("builtin", f"out_{ch}", "mixer", ctl[f"out_{ch}"]))
+        names.append(f"out_{ch}")
+        nodes += chain
+        L((f"mix_{ch}:Out", f"{names[0]}:In"))
+        for a, b in zip(names, names[1:]):
+            L((f"{a}:Out", f"{b}:In" if not b.startswith("out_") else f"{b}:In 1"))
+
+    inputs, outputs = ["in_l:In", "in_r:In"], ["out_l:Out", "out_r:Out"]
+    if p["dsp"]:
+        # nivelador → (cadena) → virtualizador → graves virtuales → limitador
+        nodes += [
+            _node("ladspa", "lev", "asuslin_leveler", {"Target": -20.0, "Max gain": 9.0, **ctl["lev"]}, plugin=DSP_SO),
+            _node("ladspa", "xtc", "asuslin_xtc", {"Delay": 0.15, **ctl["xtc"]}, plugin=DSP_SO),
+            _node("ladspa", "vb", "asuslin_vbass", ctl["vb"], plugin=DSP_SO),
+            _node("ladspa", "lim", "asuslin_limiter", {"Ceiling": -1.0, "Release": 0.08, **ctl["lim"]},
+                  plugin=DSP_SO),
+        ]
+        L(("lev:Out L", "in_l:In"))
+        L(("lev:Out R", "in_r:In"))
+        L(("out_l:Out", "xtc:In L"))
+        L(("out_r:Out", "xtc:In R"))
+        for ch in "LR":
+            L((f"xtc:Out {ch}", f"vb:In {ch}"))
+            L((f"vb:Out {ch}", f"lim:In {ch}"))
+        inputs, outputs = ["lev:In L", "lev:In R"], ["lim:Out L", "lim:Out R"]
+
+    nodes_s = "\n                    ".join(nodes)
+    links_s = "\n                    ".join(f'{{ output = "{o}" input = "{i}" }}' for o, i in links)
+    target = (f'filter.smart.target = {{ node.name = "{target_sink}" }}' if target_sink else "")
+    return f"""# Generado por Asuslin: no lo edites a mano, se reescribe desde la app.
+context.properties = {{
+    log.level = 0
+}}
+context.spa-libs = {{
+    audio.convert.* = audioconvert/libspa-audioconvert
+    support.*       = support/libspa-support
+}}
+context.modules = [
+    {{ name = libpipewire-module-rt flags = [ ifexists nofail ] }}
+    {{ name = libpipewire-module-protocol-native }}
+    {{ name = libpipewire-module-client-node }}
+    {{ name = libpipewire-module-adapter }}
+    {{ name = libpipewire-module-filter-chain
+        args = {{
+            node.description = "{NODE_DESC}"
+            media.name       = "{NODE_DESC}"
+            filter.graph = {{
+                nodes = [
+                    {nodes_s}
+                ]
+                links = [
+                    {links_s}
+                ]
+                inputs  = [ {" ".join(f'"{x}"' for x in inputs)} ]
+                outputs = [ {" ".join(f'"{x}"' for x in outputs)} ]
+            }}
+            audio.channels = 2
+            audio.position = [ FL FR ]
+            capture.props = {{
+                node.name   = "{node_name}"
+                media.class = Audio/Sink
+                filter.smart = true
+                filter.smart.name = "asuslin-sound"
+                {target}
+            }}
+            playback.props = {{
+                node.name    = "{node_name}.output"
+                node.passive = true
+            }}
+        }}
+    }}
+]
+"""
+
+
+UNIT = f"""[Unit]
+Description=Asuslin: sonido espacial para las bocinas
+After=pipewire.service wireplumber.service
+BindsTo=pipewire.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/pipewire -c {PW_CONF}
+Restart=on-failure
+Slice=session.slice
+
+[Install]
+WantedBy=pipewire.service
+"""
+
+
+# ───────────────────────── detección del contenido ─────────────────────────
+# Como el modo «dinámico» de otros sistemas de sonido: mira qué programa suena (y el
+# título de la pestaña en navegadores) y elige el modo. Las reglas van de lo más
+# específico a lo más general; gana la primera que coincide.
+
+CONTENT_RULES = (
+    # (modo, programas, palabras en el título)
+    ("voice", ("discord", "zoom", "teams", "skype", "slack", "telegram", "signal", "whatsapp", "webex",
+               "element", "mumble", "teamspeak", "jitsi", "vesktop", "webcord"),
+     ("meet", "meet.google", "google meet", "zoom", "microsoft teams", "discord", "whatsapp", "jitsi", "webex",
+      "llamada", "videollamada", "podcast", "pódcast", "audiolibro", "audiobook", "spotify – podcast")),
+    ("games", ("steam", "wine", "wine64", "wine-preloader", "proton", "gamescope", "lutris", "heroic",
+               "retroarch", "minecraft", "dolphin-emu", "pcsx2", "rpcs3", "yuzu", "ryujinx", "cemu",
+               "ppsspp", "duckstation", "itch", "bottles"),
+     ("steam", "itch.io", "now.gg", "poki", "geforce now", "xbox cloud", "crazygames")),
+    ("music", ("spotify", "rhythmbox", "lollypop", "amberol", "elisa", "clementine", "strawberry",
+               "audacious", "cmus", "tidal-hifi", "deezer", "g4music", "gapless", "tauon", "cider",
+               "quodlibet", "deadbeef", "mpd", "ncspot", "shortwave", "sublime-music", "feishin"),
+     ("youtube music", "spotify", "soundcloud", "deezer", "tidal", "apple music", "bandcamp",
+      "music video", "official video", "video oficial", "videoclip", "official audio", "audio oficial",
+      "lyric", "letra", "(audio)", "[audio]", "ft.", "feat.", "remix", "playlist", "album", "álbum",
+      " live at ", "en vivo", "radio")),
+    ("movies", ("mpv", "vlc", "totem", "celluloid", "clapper", "showtime", "kodi", "stremio", "haruna",
+                "smplayer", "mplayer", "dragon", "jellyfin", "plex", "parole", "io.github.celluloid"),
+     ("netflix", "crunchyroll", "prime video", "disney+", "disney plus", "hbo", "max", "star+",
+      "paramount", "apple tv", "vix", "pluto", "twitch", "youtube", "episode", "episodio", "season",
+      "temporada", "capítulo", "capitulo", "trailer", "tráiler", "película", "pelicula", "anime",
+      "jellyfin", "plex", "kick")),
+)
+ROLE_MODES = {"music": "music", "movie": "movies", "video": "movies", "game": "games",
+              "phone": "voice", "communication": "voice"}
+PRIORITY = ("voice", "games", "movies", "music")
+
+
+def _word_in(word, text):
+    # palabras cortas («max», «hbo») completas; frases y nombres largos por subcadena
+    if len(word) <= 4 and word.isalnum():
+        return re.search(rf"\b{re.escape(word)}\b", text) is not None
+    return word in text
+
+
+def classify_stream(props):
+    """Devuelve (modo, motivo) para un stream de reproducción, o (None, None)."""
+    role = (props.get("media.role") or "").lower()
+    if role in ROLE_MODES:
+        return ROLE_MODES[role], f"rol «{role}»"
+    binary = (props.get("application.process.binary") or "").lower()
+    app = (props.get("application.name") or "").lower()
+    app_id = (props.get("pipewire.access.portal.app_id") or props.get("application.id") or "").lower()
+    title = (props.get("media.name") or "").lower()
+    names = f"{binary} {app} {app_id}"
+    shown = props.get("application.name") or props.get("application.process.binary") or "audio"
+    browser = any(b in names for b in ("firefox", "chrom", "brave", "vivaldi", "opera", "edge", "epiphany",
+                                       "librewolf", "zen", "floorp", "webkit"))
+    if browser and title not in ("", "(null)", "audiostream", "playback", "audio"):
+        for mode, _apps, words in CONTENT_RULES:
+            for w in words:
+                if _word_in(w, title):
+                    return mode, f"{shown}: «{props.get('media.name')}»"
+        return "movies", f"{shown}: video en el navegador"
+    for mode, apps, _words in CONTENT_RULES:
+        for a in apps:
+            if a in names.split() or binary == a or app == a or a in app_id.split("."):
+                return mode, shown
+    if binary.endswith(".exe") or "wine" in names:
+        return "games", shown
+    return None, None
+
+
+def playing_streams(sink_name=NODE_NAME):
+    """Streams que están sonando (no en pausa) hacia el sonido espacial."""
+    try:
+        out = subprocess.run(["pactl", "--format=json", "list", "sink-inputs"], capture_output=True,
+                             timeout=3).stdout.decode("utf-8", "replace")
+        sinks = subprocess.run(["pactl", "--format=json", "list", "sinks", "short"], capture_output=True,
+                               timeout=3).stdout.decode("utf-8", "replace")
+        target = next((x["index"] for x in json.loads(sinks or "[]") if x.get("name") == sink_name), None)
+        items = json.loads(out or "[]")
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return []
+    return [i["properties"] for i in items
+            if i.get("sink") == target and not i.get("corked")
+            and not str(i["properties"].get("node.name", "")).startswith(NODE_NAME)]
+
+
+def detect_content(streams):
+    """Elige un modo para lo que suena. Si hay varias cosas, gana la más importante
+    (una llamada le gana a la música de fondo)."""
+    found = {}
+    for props in streams:
+        mode, why = classify_stream(props)
+        if mode and mode not in found:
+            found[mode] = why
+    for mode in PRIORITY:
+        if mode in found:
+            return mode, found[mode]
+    if streams:
+        p = streams[0]
+        return "music", (p.get("application.name") or p.get("application.process.binary") or "audio")
+    return None, None
+
+
+def read_status():
+    try:
+        with open(STATUS_FILE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_status(**st):
+    tmp = STATUS_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f)
+    os.replace(tmp, STATUS_FILE)
+
+
+def auto_daemon():
+    """Servicio asuslin-sound-auto: escucha a PipeWire y cambia de modo según lo que suena."""
+    import select
+    import time
+    spk_profile = detect_speakers()["profile"]
+    current, applied_key = None, None
+    proc, last_check, cfg_mtime = None, 0.0, 0.0
+    while True:
+        try:
+            mtime = os.path.getmtime(SETTINGS_FILE)
+        except OSError:
+            mtime = 0.0
+        cfg = load_settings()
+        if not cfg.get("auto"):
+            if proc:
+                proc.kill()
+                proc = None
+            current = applied_key = None
+            _write_status(auto=False)
+            time.sleep(3)
+            continue
+        if proc is None:
+            proc = subprocess.Popen(["pactl", "subscribe"], stdout=subprocess.PIPE, text=True)
+        ready, _, _ = select.select([proc.stdout], [], [], 4.0)
+        event = False
+        if ready:
+            line = proc.stdout.readline()
+            if not line:  # pactl terminó (p. ej. se reinició PipeWire)
+                proc = None
+                time.sleep(1)
+                continue
+            event = "sink-input" in line
+        now = time.monotonic()
+        if not (event or now - last_check > 4 or mtime != cfg_mtime):
+            continue
+        time.sleep(0.3)  # deja que lleguen las propiedades del stream nuevo
+        last_check, cfg_mtime = now, mtime
+        mode, why = detect_content(playing_streams())
+        if mode:
+            current = mode
+        mode = current or cfg["mode"]
+        key = (mode, mtime)
+        if key != applied_key and set_live(cfg, spk_profile, mode=mode):
+            applied_key = key
+        _write_status(auto=True, mode=mode, why=why or "", playing=bool(why))
+
+
+AUTO_UNIT_TEXT = f"""[Unit]
+Description=Asuslin: elige el modo de sonido según lo que se reproduce
+After={UNIT_NAME}
+BindsTo={UNIT_NAME}
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 {os.path.join(HERE, "asuslin_audio.py")} --auto
+Restart=on-failure
+RestartSec=3
+Slice=session.slice
+
+[Install]
+WantedBy={UNIT_NAME}
+"""
+
+# ───────────────────────── servicio ─────────────────────────
+
+def _systemctl(*args):
+    return subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True, timeout=10)
+
+
+def available():
+    """(ok, motivo) — si este equipo puede correr el motor."""
+    if not shutil.which("pipewire") or not shutil.which("pw-cli"):
+        return False, "Se necesita PipeWire"
+    if not glob.glob("/usr/lib*/spa-0.2/filter-graph/*builtin*") and \
+            not glob.glob("/usr/lib/*/spa-0.2/filter-graph/*builtin*"):
+        return False, "Tu PipeWire es muy antiguo (se necesita 1.2 o más nuevo)"
+    if not shutil.which("systemctl"):
+        return False, "Se necesita systemd"
+    return True, ""
+
+
+def write_files(settings, speaker_profile, sink):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    with open(PW_CONF, "w") as f:
+        f.write(build_conf(compute(settings, speaker_profile), sink))
+    os.makedirs(os.path.dirname(UNIT_FILE), exist_ok=True)
+    with open(UNIT_FILE, "w") as f:
+        f.write(UNIT)
+    with open(AUTO_UNIT_FILE, "w") as f:
+        f.write(AUTO_UNIT_TEXT)
+
+
+def start(settings, speaker_profile, sink):
+    write_files(settings, speaker_profile, sink)
+    _systemctl("daemon-reload")
+    _systemctl("enable", UNIT_NAME, AUTO_UNIT)
+    r = _systemctl("restart", UNIT_NAME)
+    _systemctl("restart", AUTO_UNIT)
+    return r.returncode == 0, r.stderr.strip()
+
+
+def stop():
+    _systemctl("disable", "--now", AUTO_UNIT, UNIT_NAME)
+
+
+def is_running():
+    return _systemctl("is-active", UNIT_NAME).stdout.strip() == "active"
+
+
+def node_id():
+    try:
+        out = subprocess.run(["pw-cli", "ls", "Node"], capture_output=True, text=True, timeout=3).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    for block in re.split(r"\n(?=\s*id \d+,)", out):
+        if re.search(rf'node\.name = "{NODE_NAME}"', block):
+            m = re.search(r"id (\d+),", block)
+            return m and m.group(1)
+    return None
+
+
+def set_live(settings, speaker_profile, nid=None, mode=None):
+    """Aplica los ajustes sin reiniciar el audio. Devuelve False si el nodo no existe."""
+    nid = nid or node_id()
+    if not nid:
+        return False
+    params = " ".join(f'"{k}" {v:.5f}' for k, v in control_params(compute(settings, speaker_profile, mode)))
+    r = subprocess.run(["pw-cli", "set-param", nid, "Props", f"{{ params = [ {params} ] }}"],
+                       capture_output=True, text=True, timeout=3)
+    return r.returncode == 0
+
+
+def easyeffects_running():
+    try:
+        out = subprocess.run(["pgrep", "-af", "easyeffects"], capture_output=True, text=True, timeout=2).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return any("easyeffects" in line and "pgrep" not in line for line in out.splitlines())
+
+
+if __name__ == "__main__":
+    import sys
+    if "--auto" in sys.argv:
+        auto_daemon()
+    else:
+        print(json.dumps(detect_content(playing_streams()), ensure_ascii=False))
