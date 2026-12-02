@@ -269,9 +269,31 @@ def has_dsp():
     return os.path.exists(DSP_SO)
 
 
-def compute(settings, speaker_profile="generic", mode=None, device="speakers"):
+LOUD_FROM, LOUD_TO = 0.55, 0.95   # volumen de las bocinas donde empieza / termina la protección
+
+
+def speaker_loudness(sink=None):
+    """Qué tan cerca del tope está el volumen de las bocinas: 0 hasta el 55 %, 1 desde el 95 %.
+    El volumen se aplica DESPUÉS de la cadena, así que la cadena no lo ve por sí sola: sin esto,
+    al tope los graves y el refuerzo llegan completos y las bocinas suenan «roncas»."""
+    sink = sink or _speaker_sink()
+    if not sink:
+        return 0.0
+    try:
+        out = subprocess.run(["pactl", "get-sink-volume", sink], capture_output=True, text=True, timeout=2).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return 0.0
+    vols = [int(x) / 100 for x in re.findall(r"(\d+)%", out)]
+    if not vols:
+        return 0.0
+    k = (max(vols) - LOUD_FROM) / (LOUD_TO - LOUD_FROM)
+    return round(min(1.0, max(0.0, k)), 1)   # en pasos de 0.1: no se reajusta con cada tecla
+
+
+def compute(settings, speaker_profile="generic", mode=None, device="speakers", loud=None):
     """Traduce los ajustes del usuario a valores de los nodos de la cadena.
-    device: «speakers» (bocinas internas) o «headphones» (audífonos)."""
+    device: «speakers» (bocinas internas) o «headphones» (audífonos).
+    loud: 0–1, qué tan alto está el volumen de las bocinas (None = leerlo ahora)."""
     m = settings["modes"][mode or settings["mode"]]
     hp_dev = device == "headphones"
     prof = SPEAKER_PROFILES.get(speaker_profile, SPEAKER_PROFILES["generic"])
@@ -294,6 +316,17 @@ def compute(settings, speaker_profile="generic", mode=None, device="speakers"):
         # cancelación de cruce (cada oído ya oye un solo canal). La espacialidad la da
         # el efecto binaural, y no se sube el volumen para cuidar los oídos.
         hp, width, amb, xtc, bass = 20.0, 1.0 + 0.3 * s, 0.10 * s, 0.0, 6.0 * b
+        loud = 0.0
+    elif loud is None:
+        loud = speaker_loudness()
+    vb_amount = b
+    if loud:
+        # Protección por volumen (como hacen los sistemas de sonido de fábrica): al subir hacia
+        # el tope se quitan los graves que la bocina ya no puede mover sin distorsionar.
+        bass *= 1 - 0.7 * loud
+        vb_amount *= 1 - 0.4 * loud
+        hp += 50.0 * loud
+        eq = [round(g * (1 - 0.75 * loud), 2) if i < 4 and g > 0 else g for i, g in enumerate(eq)]
 
     if dsp:
         # El limitador evita la saturación, así que no hace falta bajar la ganancia antes.
@@ -316,9 +349,11 @@ def compute(settings, speaker_profile="generic", mode=None, device="speakers"):
     return {
         "width": width - 1.0, "amb": amb, "bass": bass, "voice": voice, "hp": hp, "eq": eq,
         "pre_db": pre, "pre": 10 ** (pre / 20), "dsp": dsp,
-        "xtc": xtc, "vbass": b, "vbass_freq": max(80.0, hp * 1.25),
+        "xtc": xtc, "vbass": vb_amount, "vbass_freq": max(80.0, hp * 1.25),
         "leveler": 1.0 if m.get("leveler") else 0.0,
-        "boost": 0.0 if hp_dev else 8.0 * settings.get("boost", 50) / 100,
+        # El refuerzo de volumen se retira al acercarse al tope: ahí ya no hace falta y satura.
+        "boost": 0.0 if hp_dev else 8.0 * settings.get("boost", 50) / 100 * (1 - loud),
+        "ceiling": -1.0 - 1.0 * loud, "bass_limit": -12.0 * loud, "loud": loud,
         "device": device, "binaural": 0.35 + 0.65 * s if hp_dev else 0.0, "room": 0.9 * s if hp_dev else 0.0,
     }
 
@@ -332,7 +367,8 @@ def control_params(p):
         out += [(f"hp_{ch}:Freq", p["hp"]), (f"bass_{ch}:Gain", p["bass"]), (f"out_{ch}:Gain 1", p["pre"])]
         out += [(f"eq{i}_{ch}:Gain", g) for i, g in enumerate(p["eq"])]
     if p["dsp"]:
-        out += [("lev:Amount", p["leveler"]), ("lim:Gain", p["boost"])]
+        out += [("lev:Amount", p["leveler"]), ("lim:Gain", p["boost"]),
+                ("lim:Ceiling", p["ceiling"]), ("lim:Bass limit", p["bass_limit"])]
         if p["device"] == "headphones":
             out += [("bin:Amount", p["binaural"]), ("bin:Room", p["room"])]
         else:
@@ -412,7 +448,7 @@ def _module(p, node_name, desc, smart):
             _node("ladspa", "lev", "asuslin_leveler",
                   {"Target": -20.0, "Max gain": 6.0 if p["device"] == "headphones" else 9.0, **ctl["lev"]},
                   plugin=DSP_SO),
-            _node("ladspa", "lim", "asuslin_limiter", {"Ceiling": -1.0, "Release": 0.08, **ctl["lim"]},
+            _node("ladspa", "lim", "asuslin_limiter", {"Release": 0.08, **ctl["lim"]},
                   plugin=DSP_SO),
         ]
         if p["device"] == "headphones":
@@ -698,7 +734,8 @@ def auto_daemon():
     - en modo automático, elige el modo según lo que suena."""
     import select
     import time
-    spk_profile = detect_speakers()["profile"]
+    spk = detect_speakers()
+    spk_profile, spk_sink = spk["profile"], spk["sink"]
     current, applied_key, routed = None, None, ("?", None)
     proc, last_check, cfg_mtime = None, 0.0, 0.0
     while True:
@@ -713,7 +750,8 @@ def auto_daemon():
                 routed = ("?", None)
                 time.sleep(1)
                 continue
-            # sink-input: algo empezó/dejó de sonar · sink/server: se conectaron audífonos o cambió la salida
+            # sink-input: algo empezó/dejó de sonar · sink/server: se conectaron audífonos, cambió la
+            # salida o cambió el volumen
             event = any(w in line for w in ("sink-input", "'change' on sink", "'new' on sink", "'remove' on sink",
                                             "on server"))
         try:
@@ -747,7 +785,9 @@ def auto_daemon():
         else:
             current = None
             mode = cfg["mode"]
-        key = (mode, mtime, hp_nid)
+        # 3) volumen: al acercarse al tope se suavizan graves y refuerzo
+        loud = speaker_loudness(spk_sink)
+        key = (mode, mtime, hp_nid, loud)
         if key != applied_key and set_live(cfg, spk_profile, mode=mode):
             applied_key = key
         _write_status(auto=bool(cfg.get("auto")), mode=mode, why=why or "", playing=bool(why),

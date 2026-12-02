@@ -11,7 +11,9 @@
  *                    salga de fuera de la laptop
  *   asuslin_vbass    graves virtuales: crea armónicos de los graves que las bocinas
  *                    pequeñas no pueden reproducir; el oído «completa» la nota grave
- *   asuslin_limiter  limitador con anticipación: permite subir el volumen sin saturar
+ *   asuslin_limiter  limitador con anticipación: permite subir el volumen sin saturar;
+ *                    con «Bass limit» también frena los graves fuertes, que es lo que
+ *                    hace sonar «ronca» a una bocina pequeña con el volumen al tope
  *   asuslin_binaural para audífonos: dos bocinas virtuales frente a ti (diferencia de
  *                    tiempo y sombra de la cabeza entre oídos) y reflexiones de una
  *                    habitación, para que el sonido no se quede «dentro de la cabeza»
@@ -95,6 +97,7 @@ typedef struct {
     biquad lp1, lp2, hp1, lp3; float env, vb_freq;
     /* limitador */
     float *xl, *xr, *e, *m; int L, pos; float env_g, sum;
+    biquad blp_l, blp_r; float benv, bg; int bg_init;
     /* binaural */
     float *bl, *br; int blen, bpos; biquad sh_l, sh_r, rlp_l, rlp_r, rhp_l, rhp_r; int bin_init;
 } fx;
@@ -118,6 +121,7 @@ static LADSPA_Handle instantiate(const LADSPA_Descriptor *d, unsigned long rate)
     f->bl = calloc(f->blen, sizeof(float));
     f->br = calloc(f->blen, sizeof(float));
     f->env_g = 1.0f;
+    f->bg = 1.0f;
     f->pow_env = 1e-6f;
     return f;
 }
@@ -231,13 +235,30 @@ static void run_vbass(LADSPA_Handle h, unsigned long n) {
 }
 
 /* ── limitador ──
- * controles: Gain (dB, antes del limitador), Ceiling (dBFS), Release (s) */
+ * controles: Gain (dB, antes del limitador), Ceiling (dBFS), Release (s),
+ *            Bass limit (dBFS: nivel máximo de los graves bajo 250 Hz; 0 = sin límite) */
 static void run_limiter(LADSPA_Handle h, unsigned long n) {
     fx *f = h;
     float gain = db2lin(CTL(0, 0)), ceil_ = db2lin(CTL(1, -1)), rel = coef(CTL(2, 0.08f), f->fs);
+    float blim_db = CTL(3, 0), blim = db2lin(blim_db);
     int L = f->L;
+    if (!f->bg_init) {
+        bq_set(&f->blp_l, 0, 250.0f, 0.707f, f->fs); bq_set(&f->blp_r, 0, 250.0f, 0.707f, f->fs);
+        f->bg_init = 1;
+    }
+    /* el protector de graves entra rápido y suelta lento: así no «bombea» con cada golpe */
+    float b_att = coef(0.004f, f->fs), b_rel = coef(0.25f, f->fs), b_smooth = coef(0.002f, f->fs);
     for (unsigned long i = 0; i < n; i++) {
         float l = IN_L[i] * gain, r = IN_R[i] * gain;
+        /* protector de graves: si la parte grave pasa de «Bass limit», solo ella se baja
+         * (como un ecualizador que se mueve solo); medios y agudos quedan igual */
+        float lo_l = bq_run(&f->blp_l, l), lo_r = bq_run(&f->blp_r, r);
+        float bp = fmaxf(fabsf(lo_l), fabsf(lo_r));
+        f->benv += (bp - f->benv) * (bp > f->benv ? b_att : b_rel) + DENORMAL;
+        float bt = (blim_db < -0.05f && f->benv > blim) ? blim / f->benv : 1.0f;
+        f->bg += (bt - f->bg) * b_smooth;
+        l -= lo_l * (1.0f - f->bg);
+        r -= lo_r * (1.0f - f->bg);
         float pk = fmaxf(fabsf(l), fabsf(r));
         float req = pk > ceil_ ? ceil_ / pk : 1.0f;
         /* envolvente: baja al instante, sube con el tiempo de liberación */
@@ -321,7 +342,8 @@ static void run_binaural(LADSPA_Handle h, unsigned long n) {
 static const char *const names_lev[] = {"In L", "In R", "Out L", "Out R", "Amount", "Target", "Max gain"};
 static const char *const names_xtc[] = {"In L", "In R", "Out L", "Out R", "Amount", "Delay"};
 static const char *const names_vb[] = {"In L", "In R", "Out L", "Out R", "Amount", "Freq"};
-static const char *const names_lim[] = {"In L", "In R", "Out L", "Out R", "Gain", "Ceiling", "Release"};
+static const char *const names_lim[] = {"In L", "In R", "Out L", "Out R", "Gain", "Ceiling", "Release", "Bass limit"};
+static const LADSPA_PortDescriptor pd8[] = {AI, AI, AO, AO, CI, CI, CI, CI};
 static const LADSPA_PortDescriptor pd7[] = {AI, AI, AO, AO, CI, CI, CI};
 static const LADSPA_PortDescriptor pd6[] = {AI, AI, AO, AO, CI, CI};
 static const LADSPA_PortRangeHint h_lev[] = {{0}, {0}, {0}, {0},
@@ -334,7 +356,8 @@ static const char *const names_bin[] = {"In L", "In R", "Out L", "Out R", "Amoun
 static const LADSPA_PortRangeHint h_bin[] = {{0}, {0}, {0}, {0},
     {H_BOUND | H_DEF_0, 0, 1}, {H_BOUND | H_DEF_0, 0, 1}};
 static const LADSPA_PortRangeHint h_lim[] = {{0}, {0}, {0}, {0},
-    {H_BOUND | H_DEF_0, 0, 12}, {H_BOUND | H_DEF_0, -12, 0}, {H_BOUND | H_DEF_MIN, 0.01f, 1}};
+    {H_BOUND | H_DEF_0, 0, 12}, {H_BOUND | H_DEF_0, -12, 0}, {H_BOUND | H_DEF_MIN, 0.01f, 1},
+    {H_BOUND | H_DEF_0, -30, 0}};
 
 #define DESC(id, label, name, n, pd, pn, ph, fn) \
     {id, label, 0, name, "Asuslin", "MIT", n, pd, pn, ph, NULL, \
@@ -344,7 +367,7 @@ static const LADSPA_Descriptor descs[] = {
     DESC(0x41534c01, "asuslin_leveler", "Asuslin nivelador", 7, pd7, names_lev, h_lev, run_leveler),
     DESC(0x41534c02, "asuslin_xtc", "Asuslin virtualizador", 6, pd6, names_xtc, h_xtc, run_xtc),
     DESC(0x41534c03, "asuslin_vbass", "Asuslin graves virtuales", 6, pd6, names_vb, h_vb, run_vbass),
-    DESC(0x41534c04, "asuslin_limiter", "Asuslin limitador", 7, pd7, names_lim, h_lim, run_limiter),
+    DESC(0x41534c04, "asuslin_limiter", "Asuslin limitador", 8, pd8, names_lim, h_lim, run_limiter),
     DESC(0x41534c05, "asuslin_binaural", "Asuslin binaural", 6, pd6, names_bin, h_bin, run_binaural),
 };
 
