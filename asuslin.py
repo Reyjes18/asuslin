@@ -1548,6 +1548,14 @@ class SonidoPage(Page):
         self.sw.set_active(self.cfg["enabled"])
         self.sw.connect("notify::active", self._toggle)
         g.add(self.sw)
+        self.style_keys = list(AU.STYLES)
+        self.style_row = Adw.ComboRow(title="Estilo de sonido",
+                                      model=Gtk.StringList.new([AU.STYLES[k][0] for k in self.style_keys]))
+        self.style_row.add_prefix(Gtk.Image.new_from_icon_name(icon("multimedia-equalizer-symbolic",
+                                                                     "audio-x-generic-symbolic")))
+        self.style_row.connect("notify::selected", self._on_style)
+        self.style_row.set_visible(AU.has_zenbook())
+        g.add(self.style_row)
         self.corr = Adw.SwitchRow(title=f"Corrección para bocinas {prof['name']}", subtitle=prof["about"])
         self.corr.add_prefix(Gtk.Image.new_from_icon_name(icon("object-select-symbolic", "emblem-ok-symbolic")))
         self.corr.set_active(self.cfg.get("correction", True))
@@ -1568,6 +1576,7 @@ class SonidoPage(Page):
             row.add_suffix(self.boost_lbl)
             row.add_suffix(self.boost)
             self.boost.connect("value-changed", self._on_boost)
+            self.boost_row = row
             g.add(row)
         self.hp = None
         if AU.has_dsp():
@@ -1690,6 +1699,20 @@ class SonidoPage(Page):
 
     def _sync_ui(self):
         self._quiet = True
+        st = AU.style(self.cfg)
+        zen = st == "zenbook"
+        self.style_row.set_selected(self.style_keys.index(st))
+        self.style_row.set_subtitle(AU.STYLES[st][1])
+        # En el estilo Zenbook los modos y ajustes no aplican: el preset suena siempre igual.
+        for w in (self.modes_group, self.adj_group, self.corr):
+            w.set_visible(not zen)
+        if self.boost:
+            self.boost_row.set_visible(not zen)
+        if self.hp:
+            self.hp.set_subtitle("El mismo preset Zenbook también en los audífonos (jack, USB-C o Bluetooth)."
+                                 if zen else
+                                 "Sonido binaural: los audífonos suenan como bocinas frente a ti. "
+                                 "Con jack, adaptador USB-C o Bluetooth; no sube el volumen.")
         if not self.cfg.get("auto"):
             self.view_mode = self.cfg["mode"]
         m = self._mode()
@@ -1758,6 +1781,17 @@ class SonidoPage(Page):
             AU.stop()
             self.toast("Sonido espacial desactivado")
         self._sync_ui()
+        self.refresh()
+
+    def _on_style(self, row, _):
+        if self._quiet:
+            return
+        self.cfg["style"] = self.style_keys[row.get_selected()]
+        AU.save_settings(self.cfg)
+        self._sync_ui()
+        # La cadena cambia de forma: hay que reiniciar el servicio, no basta con ajustar valores.
+        if self.cfg["enabled"] and self._start():
+            self.toast(f"Estilo: {AU.STYLES[self.cfg['style']][0]}")
         self.refresh()
 
     def _on_corr(self, row, _):
@@ -1856,6 +1890,8 @@ class SonidoPage(Page):
             return
         st = AU.read_status()
         mode_txt = f"modo {AU.MODES[self.view_mode]['name']}" + (" (automático)" if self.cfg.get("auto") else "")
+        if AU.style(self.cfg) == "zenbook":
+            mode_txt = "preset Zenbook"
         kind = st.get("output")
         if kind == "headphones" and st.get("headphones_active"):
             set_pill(self.state_pill, "Audífonos", "ok")

@@ -17,6 +17,13 @@
  *   asuslin_binaural para audífonos: dos bocinas virtuales frente a ti (diferencia de
  *                    tiempo y sombra de la cabeza entre oídos) y reflexiones de una
  *                    habitación, para que el sonido no se quede «dentro de la cabeza»
+ *
+ * Para el estilo «Zenbook» (el preset de EasyEffects recreado):
+ *   asuslin_bassenh  realce de graves con el algoritmo del Bass Enhancer de Calf
+ *                    (paso bajo → saturación de válvula de TAP → paso bajo, sumado a la señal)
+ *   asuslin_comp     compresor hacia abajo como el de LSP: detector RMS del centro,
+ *                    codo suave y ataque/liberación con las mismas constantes de tiempo
+ *   asuslin_limiter5 el mismo limitador, con 5 ms de anticipación (como el LSP Limiter)
  */
 #include <math.h>
 #include <stdlib.h>
@@ -100,17 +107,25 @@ typedef struct {
     biquad blp_l, blp_r; float benv, bg; int bg_init;
     /* binaural */
     float *bl, *br; int blen, bpos; biquad sh_l, sh_r, rlp_l, rlp_r, rhp_l, rhp_r; int bin_init;
+    /* realce de graves (Calf) */
+    biquad be_lp[2][4]; float be_freq;
+    struct tapd { float drive, blend, rdrive, rbdr, kpa, kpb, ap, kc, srct, sq, knb, kna, an, imr, pwrq,
+                  prev_med, prev_out; } td[2];
+    /* compresor (LSP) */
+    float *rb; int rlen, rpos; double rsum; float cenv;
 } fx;
 
+#define UID_LIMITER5 0x41534c08
+
 static LADSPA_Handle instantiate(const LADSPA_Descriptor *d, unsigned long rate) {
-    (void)d;
     fx *f = calloc(1, sizeof(fx));
     if (!f) return NULL;
     f->fs = (float)rate;
     f->dlen = (int)(0.002f * f->fs) + 2;      /* hasta 2 ms de retardo para el xtc */
     f->dl = calloc(f->dlen, sizeof(float));
     f->dr = calloc(f->dlen, sizeof(float));
-    f->L = (int)(0.0015f * f->fs) + 1;        /* 1.5 ms de anticipación del limitador */
+    /* 1.5 ms de anticipación del limitador (5 ms en el del estilo Zenbook) */
+    f->L = (int)((d->UniqueID == UID_LIMITER5 ? 0.005f : 0.0015f) * f->fs) + 1;
     f->xl = calloc(f->L, sizeof(float));
     f->xr = calloc(f->L, sizeof(float));
     f->e = calloc(f->L, sizeof(float));
@@ -120,6 +135,8 @@ static LADSPA_Handle instantiate(const LADSPA_Descriptor *d, unsigned long rate)
     f->blen = (int)(0.045f * f->fs) + 2;      /* 45 ms para las reflexiones */
     f->bl = calloc(f->blen, sizeof(float));
     f->br = calloc(f->blen, sizeof(float));
+    f->rlen = (int)(0.010f * f->fs) + 1;      /* 10 ms de ventana RMS del compresor */
+    f->rb = calloc(f->rlen, sizeof(float));
     f->env_g = 1.0f;
     f->bg = 1.0f;
     f->pow_env = 1e-6f;
@@ -133,7 +150,7 @@ static void connect_port(LADSPA_Handle h, unsigned long p, LADSPA_Data *d) {
 static void cleanup(LADSPA_Handle h) {
     fx *f = h;
     free(f->dl); free(f->dr); free(f->xl); free(f->xr); free(f->e); free(f->m);
-    free(f->bl); free(f->br);
+    free(f->bl); free(f->br); free(f->rb);
     free(f);
 }
 
@@ -338,6 +355,107 @@ static void run_binaural(LADSPA_Handle h, unsigned long n) {
     }
 }
 
+/* ── realce de graves (Bass Enhancer de Calf, como lo usa EasyEffects) ──
+ * controles: Amount (dB), Drive (armónicos, 0.1–10), Blend (−10–10), Scope (Hz)
+ *
+ * Igual que Calf: la señal pasa por dos pasos bajo (24 dB/oct) en «Scope», se satura con la
+ * curva de válvula de TAP (genera armónicos de los graves), se vuelve a filtrar con otros dos
+ * pasos bajo y se suma a la original multiplicada por «Amount». */
+#define TD_D(x) (fabsf(x) > 1e-9f ? sqrtf(fabsf(x)) : 0.0f)
+#define TD_M(x) (fabsf(x) > 1e-9f ? (x) : 0.0f)
+
+static void tapd_set(struct tapd *t, float blend, float drive, float fs) {
+    if (t->drive == drive && t->blend == blend) return;
+    t->drive = drive; t->blend = blend;
+    t->rdrive = 12.0f / drive;
+    t->rbdr = t->rdrive / (10.5f - blend) * 780.0f / 33.0f;
+    t->kpa = TD_D(2.0f * t->rdrive * t->rdrive - 1.0f) + 1.0f;
+    t->kpb = (2.0f - t->kpa) / 2.0f;
+    t->ap = (t->rdrive * t->rdrive - t->kpa + 1.0f) / 2.0f;
+    t->kc = t->kpa / TD_D(2.0f * TD_D(2.0f * t->rdrive * t->rdrive - 1.0f) - 2.0f * t->rdrive * t->rdrive);
+    t->srct = (0.1f * fs) / (0.1f * fs + 1.0f);
+    t->sq = t->kc * t->kc + 1.0f;
+    t->knb = -1.0f * t->rbdr / TD_D(t->sq);
+    t->kna = 2.0f * t->kc * t->rbdr / TD_D(t->sq);
+    t->an = t->rbdr * t->rbdr / t->sq;
+    t->imr = 2.0f * t->knb + TD_D(2.0f * t->kna + 4.0f * t->an - 1.0f);
+    t->pwrq = 2.0f / (t->imr + 1.0f);
+}
+
+static inline float tapd_run(struct tapd *t, float x) {
+    float med;
+    if (x >= 0.0f) med = (TD_D(t->ap + x * (t->kpa - x)) + t->kpb) * t->pwrq;
+    else           med = (TD_D(t->an - x * (t->kna + x)) + t->knb) * t->pwrq * -1.0f;
+    float y = t->srct * (med - t->prev_med + t->prev_out);   /* quita la componente de CD */
+    t->prev_med = TD_M(med);
+    t->prev_out = TD_M(y);
+    return y;
+}
+
+static void run_bassenh(LADSPA_Handle h, unsigned long n) {
+    fx *f = h;
+    float amount = db2lin(CTL(0, 0)), drive = CTL(1, 8.5f), blend = CTL(2, 0), freq = CTL(3, 120);
+    if (drive < 0.1f) drive = 0.1f;
+    if (freq < 10) freq = 10;
+    if (freq != f->be_freq) {
+        for (int c = 0; c < 2; c++)
+            for (int k = 0; k < 4; k++) bq_set(&f->be_lp[c][k], 0, freq, 0.707f, f->fs);
+        f->be_freq = freq;
+    }
+    LADSPA_Data *in[2] = {IN_L, IN_R}, *out[2] = {OUT_L, OUT_R};
+    for (int c = 0; c < 2; c++) {
+        tapd_set(&f->td[c], blend, drive, f->fs);
+        biquad *q = f->be_lp[c];
+        for (unsigned long i = 0; i < n; i++) {
+            float x = in[c][i];
+            float p = bq_run(&q[1], bq_run(&q[0], x));
+            p = tapd_run(&f->td[c], p);
+            p = bq_run(&q[2], bq_run(&q[3], p));
+            out[c][i] = x + p * amount;
+        }
+    }
+}
+
+/* ── compresor (Compressor de LSP, como lo usa EasyEffects) ──
+ * controles: Threshold (dB), Ratio, Knee (dB, negativo: ancho del codo), Attack (ms),
+ *            Release (ms), Makeup (dB)
+ *
+ * Detector: RMS de 10 ms del centro (L+R)/2. La envolvente sube con «Attack» y baja con
+ * «Release» con las constantes de LSP; la misma ganancia se aplica a los dos canales. */
+static void run_comp(LADSPA_Handle h, unsigned long n) {
+    fx *f = h;
+    float thr = CTL(0, -24), ratio = CTL(1, 3), knee = CTL(2, -6), att = CTL(3, 15), rel = CTL(4, 150);
+    float makeup = db2lin(CTL(5, 0));
+    if (ratio < 1.0f) ratio = 1.0f;
+    if (knee > -0.01f) knee = -0.01f;
+    float k = 1.0f / ratio - 1.0f;
+    /* en logaritmo natural: el codo va de umbral+knee a umbral−knee */
+    float lth = thr * 0.11512925f, lks = (thr + knee) * 0.11512925f, lke = (thr - knee) * 0.11512925f;
+    float ta = 1.0f - expf(logf(1.0f - (float)M_SQRT1_2) / fmaxf(1.0f, att * 0.001f * f->fs));
+    float tr = 1.0f - expf(logf(1.0f - (float)M_SQRT1_2) / fmaxf(1.0f, rel * 0.001f * f->fs));
+    for (unsigned long i = 0; i < n; i++) {
+        float l = IN_L[i], r = IN_R[i];
+        float m = (l + r) * 0.5f, sq = m * m;
+        f->rsum += sq - f->rb[f->rpos];
+        f->rb[f->rpos] = sq;
+        if (++f->rpos >= f->rlen) { f->rpos = 0; }
+        if (f->rsum < 0) f->rsum = 0;
+        float s = sqrtf((float)(f->rsum / f->rlen));
+        f->cenv += (s > f->cenv ? ta : tr) * (s - f->cenv) + DENORMAL;
+        float g = 1.0f;
+        if (f->cenv > 1e-6f) {
+            float lx = logf(f->cenv);
+            if (lx >= lke)      g = expf(k * (lx - lth));
+            else if (lx > lks) { float d = lx - lks; g = expf(k * d * d / (2.0f * (lke - lks))); }
+        }
+        g *= makeup;
+        OUT_L[i] = l * g;
+        OUT_R[i] = r * g;
+    }
+    /* el acumulado se recalcula para que no se desvíe con el tiempo */
+    double t = 0; for (int j = 0; j < f->rlen; j++) t += f->rb[j]; f->rsum = t;
+}
+
 /* ── descriptores ── */
 static const char *const names_lev[] = {"In L", "In R", "Out L", "Out R", "Amount", "Target", "Max gain"};
 static const char *const names_xtc[] = {"In L", "In R", "Out L", "Out R", "Amount", "Delay"};
@@ -355,6 +473,16 @@ static const LADSPA_PortRangeHint h_vb[] = {{0}, {0}, {0}, {0},
 static const char *const names_bin[] = {"In L", "In R", "Out L", "Out R", "Amount", "Room"};
 static const LADSPA_PortRangeHint h_bin[] = {{0}, {0}, {0}, {0},
     {H_BOUND | H_DEF_0, 0, 1}, {H_BOUND | H_DEF_0, 0, 1}};
+static const char *const names_be[] = {"In L", "In R", "Out L", "Out R", "Amount", "Drive", "Blend", "Scope"};
+static const LADSPA_PortRangeHint h_be[] = {{0}, {0}, {0}, {0},
+    {H_BOUND | H_DEF_0, -60, 36}, {H_BOUND | H_DEF_MID, 0.1f, 10}, {H_BOUND | H_DEF_0, -10, 10},
+    {H_BOUND | H_DEF_MID, 10, 250}};
+static const char *const names_comp[] = {"In L", "In R", "Out L", "Out R",
+                                         "Threshold", "Ratio", "Knee", "Attack", "Release", "Makeup"};
+static const LADSPA_PortDescriptor pd10[] = {AI, AI, AO, AO, CI, CI, CI, CI, CI, CI};
+static const LADSPA_PortRangeHint h_comp[] = {{0}, {0}, {0}, {0},
+    {H_BOUND | H_DEF_MID, -60, 0}, {H_BOUND | H_DEF_MIN, 1, 20}, {H_BOUND | H_DEF_MID, -24, 0},
+    {H_BOUND | H_DEF_MID, 0, 200}, {H_BOUND | H_DEF_MID, 0, 1000}, {H_BOUND | H_DEF_0, 0, 24}};
 static const LADSPA_PortRangeHint h_lim[] = {{0}, {0}, {0}, {0},
     {H_BOUND | H_DEF_0, 0, 12}, {H_BOUND | H_DEF_0, -12, 0}, {H_BOUND | H_DEF_MIN, 0.01f, 1},
     {H_BOUND | H_DEF_0, -30, 0}};
@@ -369,6 +497,9 @@ static const LADSPA_Descriptor descs[] = {
     DESC(0x41534c03, "asuslin_vbass", "Asuslin graves virtuales", 6, pd6, names_vb, h_vb, run_vbass),
     DESC(0x41534c04, "asuslin_limiter", "Asuslin limitador", 8, pd8, names_lim, h_lim, run_limiter),
     DESC(0x41534c05, "asuslin_binaural", "Asuslin binaural", 6, pd6, names_bin, h_bin, run_binaural),
+    DESC(0x41534c06, "asuslin_bassenh", "Asuslin realce de graves", 8, pd8, names_be, h_be, run_bassenh),
+    DESC(0x41534c07, "asuslin_comp", "Asuslin compresor", 10, pd10, names_comp, h_comp, run_comp),
+    DESC(UID_LIMITER5, "asuslin_limiter5", "Asuslin limitador (5 ms)", 8, pd8, names_lim, h_lim, run_limiter),
 };
 
 __attribute__((visibility("default")))

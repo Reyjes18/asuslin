@@ -202,6 +202,26 @@ MODES = {
 }
 MODE_KEYS = ("spatial", "bass", "voice", "leveler", "tone", "eq")
 
+# Estilos: «spatial» es la cadena propia de Asuslin (con modos y ajustes); «zenbook» recrea el
+# preset «Zenbook» de EasyEffects con los mismos valores (bass_enhancer → compressor →
+# stereo_tools → limiter). Los modos y ajustes no aplican en «zenbook»: suena siempre igual.
+STYLES = {
+    "spatial": ("Espacial de Asuslin", "Modos automáticos, ecualizador y sonido envolvente"),
+    "zenbook": ("Preset Zenbook (como EasyEffects)",
+                "Graves realzados, compresor, estéreo más abierto y limitador: igual que tu preset de EasyEffects"),
+}
+ZENBOOK = {
+    # bass_enhancer#0 (Calf): amount en dB, harmonics, blend, scope en Hz
+    "bass": {"Amount": 4.0, "Drive": 8.5, "Blend": 0.0, "Scope": 120.0},
+    # compressor#0 (LSP, Downward): detector RMS del centro
+    "comp": {"Threshold": -24.0, "Ratio": 3.0, "Knee": -6.0, "Attack": 15.0, "Release": 150.0, "Makeup": 6.0},
+    # stereo_tools#0 (Calf): stereo-base 0.3 → L' = (1+b)·L − b·R
+    "stereo_base": 0.3,
+    # limiter#0 (LSP): entrada +7 dB, umbral −1 dB y «gain boost» (+1 dB a la salida) es lo
+    # mismo que +8 dB limitando a 0 dBFS. Release corto como el «Herm Thin» de 50 ms.
+    "lim": {"Gain": 8.0, "Ceiling": 0.0, "Release": 0.015, "Bass limit": 0.0},
+}
+
 
 def default_mode(key):
     m = {k: MODES[key][k] for k in ("spatial", "bass", "voice", "leveler", "tone")}
@@ -213,7 +233,7 @@ def load_settings():
     # auto: elige el modo según lo que suena · boost: volumen extra (0–100) con el limitador
     # headphones: aplicar también en audífonos (con su propia cadena binaural)
     s = {"enabled": False, "mode": "music", "auto": True, "headphones": True, "boost": 50, "correction": True,
-         "modes": {}}
+         "style": "spatial", "modes": {}}
     try:
         with open(SETTINGS_FILE) as f:
             s.update(json.load(f))
@@ -225,6 +245,8 @@ def load_settings():
         s["modes"][k] = m
     if s["mode"] not in MODES:
         s["mode"] = "music"
+    if s["style"] not in STYLES:
+        s["style"] = "spatial"
     return s
 
 
@@ -269,6 +291,20 @@ def has_dsp():
     return os.path.exists(DSP_SO)
 
 
+def has_zenbook():
+    """El estilo Zenbook necesita la versión del plugin con realce de graves y compresor."""
+    try:
+        with open(DSP_SO, "rb") as f:
+            return b"asuslin_comp" in f.read()
+    except OSError:
+        return False
+
+
+def style(settings):
+    st = settings.get("style", "spatial")
+    return "zenbook" if st == "zenbook" and has_zenbook() else "spatial"
+
+
 LOUD_FROM, LOUD_TO = 0.55, 0.95   # volumen de las bocinas donde empieza / termina la protección
 
 
@@ -294,6 +330,8 @@ def compute(settings, speaker_profile="generic", mode=None, device="speakers", l
     """Traduce los ajustes del usuario a valores de los nodos de la cadena.
     device: «speakers» (bocinas internas) o «headphones» (audífonos).
     loud: 0–1, qué tan alto está el volumen de las bocinas (None = leerlo ahora)."""
+    if style(settings) == "zenbook":
+        return {"style": "zenbook", "device": device, "dsp": True}
     m = settings["modes"][mode or settings["mode"]]
     hp_dev = device == "headphones"
     prof = SPEAKER_PROFILES.get(speaker_profile, SPEAKER_PROFILES["generic"])
@@ -360,6 +398,8 @@ def compute(settings, speaker_profile="generic", mode=None, device="speakers", l
 
 def control_params(p):
     """Lista nombre/valor para pw-cli set-param (y para el estado inicial de la cadena)."""
+    if p.get("style") == "zenbook":
+        return []   # valores fijos: van en la configuración de la cadena
     out = [("mix_l:Gain 3", p["width"]), ("mix_r:Gain 3", -p["width"]),
            ("mix_l:Gain 4", p["amb"]), ("mix_r:Gain 4", -p["amb"]),
            ("voice:Gain", p["voice"])]
@@ -389,8 +429,29 @@ def _node(kind, name, label, control=None, config=None, plugin=None):
     return s + " }"
 
 
+def _zenbook_graph():
+    """Nodos, enlaces, entradas y salidas del preset Zenbook de EasyEffects."""
+    z = ZENBOOK
+    b = z["stereo_base"]
+    nodes = [
+        _node("ladspa", "be", "asuslin_bassenh", z["bass"], plugin=DSP_SO),
+        _node("ladspa", "comp", "asuslin_comp", z["comp"], plugin=DSP_SO),
+        _node("builtin", "st_l", "mixer", {"Gain 1": 1.0 + b, "Gain 2": -b}),
+        _node("builtin", "st_r", "mixer", {"Gain 1": 1.0 + b, "Gain 2": -b}),
+        _node("ladspa", "lim", "asuslin_limiter5", z["lim"], plugin=DSP_SO),
+    ]
+    links = [("be:Out L", "comp:In L"), ("be:Out R", "comp:In R"),
+             ("comp:Out L", "st_l:In 1"), ("comp:Out R", "st_l:In 2"),
+             ("comp:Out R", "st_r:In 1"), ("comp:Out L", "st_r:In 2"),
+             ("st_l:Out", "lim:In L"), ("st_r:Out", "lim:In R")]
+    return nodes, links, ["be:In L", "be:In R"], ["lim:Out L", "lim:Out R"]
+
+
 def _module(p, node_name, desc, smart):
     """Un módulo filter-chain con la cadena completa para p["device"]."""
+    if p.get("style") == "zenbook":
+        nodes, links, inputs, outputs = _zenbook_graph()
+        return _module_text(nodes, links, inputs, outputs, node_name, desc, smart)
     ctl = {}
     for k, v in control_params(p):
         node, port = k.split(":", 1)
@@ -466,7 +527,10 @@ def _module(p, node_name, desc, smart):
             for ch in "LR":
                 L((f"{a}:Out {ch}", f"{b}:In {ch}"))
         inputs, outputs = ["lev:In L", "lev:In R"], ["lim:Out L", "lim:Out R"]
+    return _module_text(nodes, links, inputs, outputs, node_name, desc, smart)
 
+
+def _module_text(nodes, links, inputs, outputs, node_name, desc, smart):
     nodes_s = "\n                    ".join(nodes)
     links_s = "\n                    ".join(f'{{ output = "{o}" input = "{i}" }}' for o, i in links)
     smart_s = "\n                ".join(smart)
